@@ -65,10 +65,10 @@ function splitCsvLine(line: string): string[] {
   return result;
 }
 
-function formatAccountLabel(code: string, name: string): string {
+function cleanAccountDisplay(code: string, name: string): string {
   const c = code.trim();
   const n = name.trim();
-  if (c && n) return `${c} ${n}`;
+  if (c && n) return `${c} - ${n}`;
   return c || n || 'Unnamed Account';
 }
 
@@ -167,7 +167,7 @@ function analyzeCsv(csvText: string): {
         id: `dup-${r.rowNumber}`,
         rowNumber: r.rowNumber,
         issueType: 'Duplicate',
-        accountOrRef: `${r.accountCode || 'No Code'} · ${r.accountName || 'Account'} (Ref: ${r.reference || 'N/A'})`,
+        accountOrRef: `${cleanAccountDisplay(r.accountCode, r.accountName)} (Ref: ${r.reference || 'N/A'})`,
         reason: `Exact duplicate of Row ${prevRow} ($${(r.debit || r.credit).toFixed(2)}).`,
         status: 'Needs Correction',
       });
@@ -190,7 +190,7 @@ function analyzeCsv(csvText: string): {
       if (Math.abs(diff) >= 0.01) {
         const rowNums = group.map((x) => x.rowNumber).join(', ');
         const uniqueAccts = Array.from(
-          new Set(group.map((x) => formatAccountLabel(x.accountCode, x.accountName)))
+          new Set(group.map((x) => cleanAccountDisplay(x.accountCode, x.accountName)))
         );
         const accts = uniqueAccts.join(' vs ');
         const hasDupInGroup = group.some((x) => duplicateRowNumbers.has(x.rowNumber));
