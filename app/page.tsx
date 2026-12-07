@@ -65,6 +65,13 @@ function splitCsvLine(line: string): string[] {
   return result;
 }
 
+function formatAccountLabel(code: string, name: string): string {
+  const c = code.trim();
+  const n = name.trim();
+  if (c && n) return `${c} ${n}`;
+  return c || n || 'Unnamed Account';
+}
+
 function analyzeCsv(csvText: string): {
   rows: LedgerRow[];
   totalDebit: number;
@@ -131,6 +138,7 @@ function analyzeCsv(csvText: string): {
 
   const exceptions: ExceptionItem[] = [];
   const seenSignatures = new Map<string, number>();
+  const duplicateRowNumbers = new Set<number>();
   const byRef = new Map<string, LedgerRow[]>();
 
   for (const r of rows) {
@@ -154,6 +162,7 @@ function analyzeCsv(csvText: string): {
     const sig = `${r.date}|${r.accountCode}|${r.reference}|${r.debit}|${r.credit}`;
     const prevRow = seenSignatures.get(sig);
     if (prevRow) {
+      duplicateRowNumbers.add(r.rowNumber);
       exceptions.push({
         id: `dup-${r.rowNumber}`,
         rowNumber: r.rowNumber,
@@ -180,13 +189,21 @@ function analyzeCsv(csvText: string): {
       const diff = Number((dr - cr).toFixed(2));
       if (Math.abs(diff) >= 0.01) {
         const rowNums = group.map((x) => x.rowNumber).join(', ');
-        const accts = group.map((x) => `${x.accountCode} ${x.accountName}`).join(' vs ');
+        const uniqueAccts = Array.from(
+          new Set(group.map((x) => formatAccountLabel(x.accountCode, x.accountName)))
+        );
+        const accts = uniqueAccts.join(' vs ');
+        const hasDupInGroup = group.some((x) => duplicateRowNumbers.has(x.rowNumber));
+        const overlapNote = hasDupInGroup
+          ? ' Note: Includes a flagged duplicate row affecting group totals.'
+          : '';
+
         exceptions.push({
           id: `mismatch-${ref}`,
           rowNumber: group[0].rowNumber,
           issueType: 'Balance Mismatch',
           accountOrRef: `${accts} (Ref: ${ref})`,
-          reason: `Rows ${rowNums} have Debit $${dr.toFixed(2)} vs Credit $${cr.toFixed(2)} (variance: $${Math.abs(diff).toFixed(2)}).`,
+          reason: `Rows ${rowNums} have Debit $${dr.toFixed(2)} vs Credit $${cr.toFixed(2)} (variance: $${Math.abs(diff).toFixed(2)}).${overlapNote}`,
           status: 'Needs Correction',
         });
       }
@@ -286,6 +303,13 @@ export default function HomePage() {
   }, [exceptions, statusFilter, issueFilter, searchQuery]);
 
   const downloadReport = () => {
+    const currentNeedsCorrection = exceptions.filter(
+      (e) => e.status === 'Needs Correction'
+    ).length;
+    const currentReviewed = exceptions.filter(
+      (e) => e.status === 'Reviewed'
+    ).length;
+
     const today = new Date().toISOString().slice(0, 10);
     const lines = [
       'QuickBooks Desktop to Xero Migration Checker - Summary Report',
@@ -296,8 +320,8 @@ export default function HomePage() {
       `Difference,${difference.toFixed(2)}`,
       `Trial Balance Status,${isMatched ? 'Matched' : 'Unmatched'}`,
       `Total Issues Found,${exceptions.length}`,
-      `Needs Correction,${needsCorrectionCount}`,
-      `Reviewed,${reviewedCount}`,
+      `Needs Correction,${currentNeedsCorrection}`,
+      `Reviewed,${currentReviewed}`,
       '',
       'Row #,Issue Type,Account / Reference,Status,Reason',
       ...exceptions.map(
