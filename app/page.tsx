@@ -68,7 +68,8 @@ function splitCsvLine(line: string): string[] {
 function cleanAccountDisplay(code: string, name: string): string {
   const c = code.trim();
   const n = name.trim();
-  if (!c) return n || 'Unnamed Account';
+  if (!c && !n) return 'Unnamed Account';
+  if (!c) return n;
   if (!n) return c;
   if (n.toLowerCase().includes(c.toLowerCase())) return n;
   if (c.toLowerCase() === n.toLowerCase()) return c;
