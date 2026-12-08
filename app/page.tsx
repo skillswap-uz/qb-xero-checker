@@ -26,6 +26,16 @@ interface ExceptionItem {
   status: ReviewStatus;
 }
 
+interface CsvAnalysisResult {
+  error?: string;
+  rows: LedgerRow[];
+  totalDebit: number;
+  totalCredit: number;
+  difference: number;
+  isMatched: boolean;
+  exceptions: ExceptionItem[];
+}
+
 const TEMPLATE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00`;
 
@@ -41,6 +51,15 @@ const SAMPLE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-12,1000,Business Checking,JE-2026-09,0.00,3240.00
 2026-01-14,,Office Supplies,EXP-4012,450.00,0.00
 2026-01-14,1000,Business Checking,EXP-4012,0.00,450.00`;
+
+const EMPTY_RESULT: CsvAnalysisResult = {
+  rows: [],
+  totalDebit: 0,
+  totalCredit: 0,
+  difference: 0,
+  isMatched: true,
+  exceptions: [],
+};
 
 function parseStrictNumber(val: string): number | null {
   const trimmed = (val || '').trim();
@@ -84,21 +103,12 @@ function cleanAccountDisplay(code: string, name: string): string {
   return `${c} (${n})`;
 }
 
-function analyzeCsv(csvText: string):
-  | {
-      error: string;
-    }
-  | {
-      error?: undefined;
-      rows: LedgerRow[];
-      totalDebit: number;
-      totalCredit: number;
-      difference: number;
-      isMatched: boolean;
-      exceptions: ExceptionItem[];
-    } {
+function analyzeCsv(csvText: string): CsvAnalysisResult {
   if (!csvText || !csvText.trim()) {
-    return { error: 'Uploaded file is empty. Please provide a valid trial balance CSV.' };
+    return {
+      ...EMPTY_RESULT,
+      error: 'Uploaded file is empty. Please provide a valid trial balance CSV.',
+    };
   }
 
   const lines = csvText
@@ -108,6 +118,7 @@ function analyzeCsv(csvText: string):
 
   if (lines.length < 2) {
     return {
+      ...EMPTY_RESULT,
       error:
         'CSV must include a header row and at least one data row. Required columns: Date, Account Code, Account Name, Reference, Debit, Credit.',
     };
@@ -134,6 +145,7 @@ function analyzeCsv(csvText: string):
 
   if (missingCols.length > 0) {
     return {
+      ...EMPTY_RESULT,
       error: `Missing required CSV column(s): ${missingCols.join(', ')}. Expected: Date, Account Code, Account Name, Reference, Debit, Credit.`,
     };
   }
@@ -149,6 +161,7 @@ function analyzeCsv(csvText: string):
 
     if (debit === null || credit === null) {
       return {
+        ...EMPTY_RESULT,
         error: `Row ${i + 1} has a non-numeric Debit or Credit value. Amounts must be numeric (e.g., 1500.00 or 0.00).`,
       };
     }
