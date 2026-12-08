@@ -26,6 +26,9 @@ interface ExceptionItem {
   status: ReviewStatus;
 }
 
+const TEMPLATE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
+2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00`;
+
 const SAMPLE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00
 2026-01-06,2000,Accounts Payable,BILL-201,0.00,15000.00
@@ -39,10 +42,15 @@ const SAMPLE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-14,,Office Supplies,EXP-4012,450.00,0.00
 2026-01-14,1000,Business Checking,EXP-4012,0.00,450.00`;
 
-function parseNumber(val: string): number {
-  const cleaned = (val || '').replace(/[$,\s]/g, '');
-  const num = parseFloat(cleaned);
-  return Number.isFinite(num) ? num : 0;
+function parseStrictNumber(val: string): number | null {
+  const trimmed = (val || '').trim();
+  if (!trimmed) return 0;
+  const cleaned = trimmed.replace(/[$,\s]/g, '');
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(cleaned)) {
+    return null;
+  }
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
 }
 
 function splitCsvLine(line: string): string[] {
@@ -76,14 +84,23 @@ function cleanAccountDisplay(code: string, name: string): string {
   return `${c} (${n})`;
 }
 
-function analyzeCsv(csvText: string): {
-  rows: LedgerRow[];
-  totalDebit: number;
-  totalCredit: number;
-  difference: number;
-  isMatched: boolean;
-  exceptions: ExceptionItem[];
-} {
+function analyzeCsv(csvText: string):
+  | {
+      error: string;
+    }
+  | {
+      error?: undefined;
+      rows: LedgerRow[];
+      totalDebit: number;
+      totalCredit: number;
+      difference: number;
+      isMatched: boolean;
+      exceptions: ExceptionItem[];
+    } {
+  if (!csvText || !csvText.trim()) {
+    return { error: 'Uploaded file is empty. Please provide a valid trial balance CSV.' };
+  }
+
   const lines = csvText
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -91,27 +108,35 @@ function analyzeCsv(csvText: string): {
 
   if (lines.length < 2) {
     return {
-      rows: [],
-      totalDebit: 0,
-      totalCredit: 0,
-      difference: 0,
-      isMatched: true,
-      exceptions: [],
+      error:
+        'CSV must include a header row and at least one data row. Required columns: Date, Account Code, Account Name, Reference, Debit, Credit.',
     };
   }
 
   const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
-  const findCol = (names: string[], fallback: number) => {
-    const idx = headers.findIndex((h) => names.some((n) => h.includes(n)));
-    return idx >= 0 ? idx : fallback;
-  };
+  const findCol = (names: string[]) =>
+    headers.findIndex((h) => names.some((n) => h.includes(n)));
 
-  const dateIdx = findCol(['date'], 0);
-  const codeIdx = findCol(['code', 'acct'], 1);
-  const nameIdx = findCol(['account', 'name', 'desc'], 2);
-  const refIdx = findCol(['ref', 'num', 'memo'], 3);
-  const debitIdx = findCol(['debit', 'dr'], 4);
-  const creditIdx = findCol(['credit', 'cr'], 5);
+  const dateIdx = findCol(['date']);
+  const codeIdx = findCol(['code', 'acct']);
+  const nameIdx = findCol(['account', 'name', 'desc']);
+  const refIdx = findCol(['ref', 'num', 'memo']);
+  const debitIdx = findCol(['debit', 'dr']);
+  const creditIdx = findCol(['credit', 'cr']);
+
+  const missingCols: string[] = [];
+  if (dateIdx < 0) missingCols.push('Date');
+  if (codeIdx < 0) missingCols.push('Account Code');
+  if (nameIdx < 0) missingCols.push('Account Name');
+  if (refIdx < 0) missingCols.push('Reference');
+  if (debitIdx < 0) missingCols.push('Debit');
+  if (creditIdx < 0) missingCols.push('Credit');
+
+  if (missingCols.length > 0) {
+    return {
+      error: `Missing required CSV column(s): ${missingCols.join(', ')}. Expected: Date, Account Code, Account Name, Reference, Debit, Credit.`,
+    };
+  }
 
   const rows: LedgerRow[] = [];
   let totalDebit = 0;
@@ -119,8 +144,15 @@ function analyzeCsv(csvText: string): {
 
   for (let i = 1; i < lines.length; i++) {
     const cols = splitCsvLine(lines[i]);
-    const debit = parseNumber(cols[debitIdx] ?? '0');
-    const credit = parseNumber(cols[creditIdx] ?? '0');
+    const debit = parseStrictNumber(cols[debitIdx] ?? '');
+    const credit = parseStrictNumber(cols[creditIdx] ?? '');
+
+    if (debit === null || credit === null) {
+      return {
+        error: `Row ${i + 1} has a non-numeric Debit or Credit value. Amounts must be numeric (e.g., 1500.00 or 0.00).`,
+      };
+    }
+
     const row: LedgerRow = {
       rowNumber: i + 1,
       date: cols[dateIdx] ?? '',
@@ -227,13 +259,34 @@ export default function HomePage() {
   const [difference, setDifference] = useState<number>(0);
   const [isMatched, setIsMatched] = useState<boolean>(true);
   const [exceptions, setExceptions] = useState<ExceptionItem[]>([]);
+  const [validationError, setValidationError] = useState<string>('');
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('All');
   const [issueFilter, setIssueFilter] = useState<IssueFilter>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
+  const clearReconciliationState = (nextFileName: string) => {
+    setFileName(nextFileName);
+    setRows([]);
+    setTotalDebit(0);
+    setTotalCredit(0);
+    setDifference(0);
+    setIsMatched(true);
+    setExceptions([]);
+    setStatusFilter('All');
+    setIssueFilter('All');
+    setSearchQuery('');
+  };
+
   const loadCsvText = (text: string, label: string) => {
     const result = analyzeCsv(text);
+    if (result.error) {
+      clearReconciliationState(label);
+      setValidationError(result.error);
+      return;
+    }
+
+    setValidationError('');
     setFileName(label);
     setRows(result.rows);
     setTotalDebit(result.totalDebit);
@@ -247,20 +300,35 @@ export default function HomePage() {
   };
 
   const resetAll = () => {
-    setFileName('No file loaded');
-    setRows([]);
-    setTotalDebit(0);
-    setTotalCredit(0);
-    setDifference(0);
-    setIsMatched(true);
-    setExceptions([]);
-    setStatusFilter('All');
-    setIssueFilter('All');
-    setSearchQuery('');
+    clearReconciliationState('No file loaded');
+    setValidationError('');
+  };
+
+  const downloadTemplateCsv = () => {
+    const blob = new Blob([TEMPLATE_CSV], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'qb-to-xero-trial-balance-template.csv';
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleFile = (file?: File) => {
     if (!file) return;
+    const isCsv =
+      file.name.toLowerCase().endsWith('.csv') ||
+      file.type === 'text/csv' ||
+      file.type === '';
+
+    if (!isCsv) {
+      clearReconciliationState(file.name);
+      setValidationError(
+        `Invalid file type for "${file.name}". Please upload a .csv file.`
+      );
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = (e) => {
       const content = String(e.target?.result ?? '');
@@ -343,6 +411,8 @@ export default function HomePage() {
     URL.revokeObjectURL(url);
   };
 
+  const hasLoadedData = rows.length > 0 && !validationError;
+
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100 p-6 md:p-10">
       <div className="max-w-6xl mx-auto space-y-6">
@@ -367,6 +437,13 @@ export default function HomePage() {
               className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-4 py-2.5 text-sm font-medium text-white transition cursor-pointer"
             >
               Load Sample QB-to-Xero CSV
+            </button>
+            <button
+              type="button"
+              onClick={downloadTemplateCsv}
+              className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-4 py-2.5 text-sm font-medium text-slate-100 transition cursor-pointer"
+            >
+              Download CSV Template
             </button>
             <button
               type="button"
@@ -420,6 +497,28 @@ export default function HomePage() {
               Active File: <strong className="text-slate-200">{fileName}</strong> ({rows.length} rows)
             </span>
           </div>
+
+          {/* Required CSV Columns Guide */}
+          <div className="mt-4 pt-4 border-t border-slate-800/80 text-left max-w-4xl mx-auto">
+            <p className="text-xs font-semibold text-slate-300">
+              Required CSV columns:{' '}
+              <span className="font-mono text-indigo-300">
+                Date, Account Code, Account Name, Reference, Debit, Credit
+              </span>
+            </p>
+            <p className="text-xs text-slate-400 mt-1 font-mono break-all">
+              Example row: 2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00
+            </p>
+          </div>
+
+          {validationError && (
+            <div
+              role="alert"
+              className="mt-4 rounded-lg bg-rose-500/15 border border-rose-500/40 px-4 py-3 text-xs font-medium text-rose-200 text-left max-w-4xl mx-auto"
+            >
+              {validationError}
+            </div>
+          )}
         </div>
 
         {/* Summary Cards */}
@@ -429,28 +528,40 @@ export default function HomePage() {
               <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
                 Trial Balance Summary
               </h2>
-              <span
-                className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                  isMatched
-                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                    : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                }`}
-              >
-                {isMatched ? 'Matched' : 'Unmatched'}
-              </span>
+              {hasLoadedData ? (
+                <span
+                  className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                    isMatched
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                  }`}
+                >
+                  {isMatched ? 'Matched' : 'Unmatched'}
+                </span>
+              ) : (
+                <span className="rounded-full px-3 py-1 text-xs font-semibold bg-slate-800 text-slate-400 border border-slate-700">
+                  {validationError ? 'Invalid File' : 'No Data'}
+                </span>
+              )}
             </div>
             <div className="grid grid-cols-3 gap-3 pt-1">
               <div>
                 <div className="text-xs text-slate-400">Total Debit</div>
-                <div className="text-lg font-bold text-white">${totalDebit.toFixed(2)}</div>
+                <div className="text-lg font-bold text-white">
+                  {hasLoadedData ? `$${totalDebit.toFixed(2)}` : '—'}
+                </div>
               </div>
               <div>
                 <div className="text-xs text-slate-400">Total Credit</div>
-                <div className="text-lg font-bold text-white">${totalCredit.toFixed(2)}</div>
+                <div className="text-lg font-bold text-white">
+                  {hasLoadedData ? `$${totalCredit.toFixed(2)}` : '—'}
+                </div>
               </div>
               <div>
                 <div className="text-xs text-slate-400">Difference</div>
-                <div className="text-lg font-bold text-amber-300">${difference.toFixed(2)}</div>
+                <div className="text-lg font-bold text-amber-300">
+                  {hasLoadedData ? `$${difference.toFixed(2)}` : '—'}
+                </div>
               </div>
             </div>
           </div>
@@ -462,15 +573,21 @@ export default function HomePage() {
             <div className="grid grid-cols-3 gap-3 pt-1">
               <div>
                 <div className="text-xs text-slate-400">Issues Found</div>
-                <div className="text-lg font-bold text-white">{exceptions.length}</div>
+                <div className="text-lg font-bold text-white">
+                  {hasLoadedData ? exceptions.length : '—'}
+                </div>
               </div>
               <div>
                 <div className="text-xs text-slate-400">Needs Correction</div>
-                <div className="text-lg font-bold text-amber-300">{needsCorrectionCount}</div>
+                <div className="text-lg font-bold text-amber-300">
+                  {hasLoadedData ? needsCorrectionCount : '—'}
+                </div>
               </div>
               <div>
                 <div className="text-xs text-slate-400">Reviewed</div>
-                <div className="text-lg font-bold text-emerald-300">{reviewedCount}</div>
+                <div className="text-lg font-bold text-emerald-300">
+                  {hasLoadedData ? reviewedCount : '—'}
+                </div>
               </div>
             </div>
           </div>
@@ -537,7 +654,9 @@ export default function HomePage() {
                 {filteredExceptions.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-8 px-4 text-center text-slate-400">
-                      {exceptions.length === 0
+                      {validationError
+                        ? 'Fix the CSV validation error above and upload a valid file.'
+                        : exceptions.length === 0
                         ? 'No exceptions detected yet. Click “Load Sample QB-to-Xero CSV” or upload a CSV file.'
                         : 'No matching exceptions for the current filter/search.'}
                     </td>
