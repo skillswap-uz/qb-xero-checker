@@ -2,7 +2,11 @@
 
 import React, { useMemo, useState } from 'react';
 
-type IssueType = 'Duplicate' | 'Missing Field' | 'Balance Mismatch';
+type IssueType =
+  | 'Duplicate'
+  | 'Missing Field'
+  | 'Balance Mismatch'
+  | 'Trial Balance Imbalance';
 type ReviewStatus = 'Needs Correction' | 'Reviewed';
 type StatusFilter = 'All' | ReviewStatus;
 type IssueFilter = 'All' | IssueType;
@@ -44,7 +48,7 @@ const SAMPLE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-06,2000,Accounts Payable,BILL-201,0.00,15000.00
 2026-01-08,4000,Consulting Income,INV-301,0.00,25000.00
 2026-01-08,1000,Business Checking,INV-301,25000.00,0.00
-2026-01-10,6100,Software & Subscriptions,INV-8841,1250.00,0.00
+2026-01-10,6100,Software & Subscriptions,INV-8841,1250.00,00
 2026-01-10,1000,Business Checking,INV-8841,0.00,1250.00
 2026-01-10,6100,Software & Subscriptions,INV-8841,1250.00,0.00
 2026-01-12,1500,Office Equipment,JE-2026-09,3420.00,0.00
@@ -57,7 +61,7 @@ const EMPTY_RESULT: CsvAnalysisResult = {
   totalDebit: 0,
   totalCredit: 0,
   difference: 0,
-  isMatched: true,
+  isMatched: false,
   exceptions: [],
 };
 
@@ -259,6 +263,17 @@ function analyzeCsv(csvText: string): CsvAnalysisResult {
     }
   });
 
+  if (!isMatched) {
+    exceptions.push({
+      id: 'trial-balance-imbalance',
+      rowNumber: rows[0]?.rowNumber ?? 1,
+      issueType: 'Trial Balance Imbalance',
+      accountOrRef: `All Ledger Rows (${rows.length} rows)`,
+      reason: `Total Debit $${totalDebit.toFixed(2)} vs Total Credit $${totalCredit.toFixed(2)} (difference: $${Math.abs(difference).toFixed(2)}).`,
+      status: 'Needs Correction',
+    });
+  }
+
   exceptions.sort((a, b) => a.rowNumber - b.rowNumber);
 
   return { rows, totalDebit, totalCredit, difference, isMatched, exceptions };
@@ -270,7 +285,7 @@ export default function HomePage() {
   const [totalDebit, setTotalDebit] = useState<number>(0);
   const [totalCredit, setTotalCredit] = useState<number>(0);
   const [difference, setDifference] = useState<number>(0);
-  const [isMatched, setIsMatched] = useState<boolean>(true);
+  const [isMatched, setIsMatched] = useState<boolean>(false);
   const [exceptions, setExceptions] = useState<ExceptionItem[]>([]);
   const [validationError, setValidationError] = useState<string>('');
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -284,7 +299,7 @@ export default function HomePage() {
     setTotalDebit(0);
     setTotalCredit(0);
     setDifference(0);
-    setIsMatched(true);
+    setIsMatched(false);
     setExceptions([]);
     setStatusFilter('All');
     setIssueFilter('All');
@@ -403,7 +418,7 @@ export default function HomePage() {
       `Total Debit,${totalDebit.toFixed(2)}`,
       `Total Credit,${totalCredit.toFixed(2)}`,
       `Difference,${difference.toFixed(2)}`,
-      `Trial Balance Status,${isMatched ? 'Matched' : 'Unmatched'}`,
+      `Trial Balance Status,${hasLoadedData ? (isMatched ? 'Matched' : 'Unmatched') : 'No file loaded'}`,
       `Total Issues Found,${exceptions.length}`,
       `Needs Correction,${currentNeedsCorrection}`,
       `Reviewed,${currentReviewed}`,
@@ -553,7 +568,7 @@ export default function HomePage() {
                 </span>
               ) : (
                 <span className="rounded-full px-3 py-1 text-xs font-semibold bg-slate-800 text-slate-400 border border-slate-700">
-                  {validationError ? 'Invalid File' : 'No Data'}
+                  {validationError ? 'Invalid File' : 'No file loaded'}
                 </span>
               )}
             </div>
@@ -641,6 +656,7 @@ export default function HomePage() {
                 <option value="All">All Issues</option>
                 <option value="Duplicate">Duplicate</option>
                 <option value="Balance Mismatch">Balance Mismatch</option>
+                <option value="Trial Balance Imbalance">Trial Balance Imbalance</option>
                 <option value="Missing Field">Missing Field</option>
               </select>
               <input
