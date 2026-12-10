@@ -48,7 +48,7 @@ const SAMPLE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-06,2000,Accounts Payable,BILL-201,0.00,15000.00
 2026-01-08,4000,Consulting Income,INV-301,0.00,25000.00
 2026-01-08,1000,Business Checking,INV-301,25000.00,0.00
-2026-01-10,6100,Software & Subscriptions,INV-8841,1250.00,00
+2026-01-10,6100,Software & Subscriptions,INV-8841,1250.00,0.00
 2026-01-10,1000,Business Checking,INV-8841,0.00,1250.00
 2026-01-10,6100,Software & Subscriptions,INV-8841,1250.00,0.00
 2026-01-12,1500,Office Equipment,JE-2026-09,3420.00,0.00
@@ -105,6 +105,11 @@ function cleanAccountDisplay(code: string, name: string): string {
   if (n.toLowerCase().includes(c.toLowerCase())) return n;
   if (c.toLowerCase() === n.toLowerCase()) return c;
   return `${c} (${n})`;
+}
+
+function escapeCsvCell(value: string | number): string {
+  const str = String(value ?? '');
+  return `"${str.replace(/"/g, '""')}"`;
 }
 
 function analyzeCsv(csvText: string): CsvAnalysisResult {
@@ -402,6 +407,8 @@ export default function HomePage() {
     });
   }, [exceptions, statusFilter, issueFilter, searchQuery]);
 
+  const hasLoadedData = rows.length > 0 && !validationError;
+
   const downloadReport = () => {
     const currentNeedsCorrection = exceptions.filter(
       (e) => e.status === 'Needs Correction'
@@ -411,26 +418,51 @@ export default function HomePage() {
     ).length;
 
     const today = new Date().toISOString().slice(0, 10);
-    const lines = [
-      'QuickBooks Desktop to Xero Migration Checker - Summary Report',
-      `Source File,${fileName}`,
-      `Total Records,${rows.length}`,
-      `Total Debit,${totalDebit.toFixed(2)}`,
-      `Total Credit,${totalCredit.toFixed(2)}`,
-      `Difference,${difference.toFixed(2)}`,
-      `Trial Balance Status,${hasLoadedData ? (isMatched ? 'Matched' : 'Unmatched') : 'No file loaded'}`,
-      `Total Issues Found,${exceptions.length}`,
-      `Needs Correction,${currentNeedsCorrection}`,
-      `Reviewed,${currentReviewed}`,
-      '',
-      'Row #,Issue Type,Account / Reference,Status,Reason',
-      ...exceptions.map(
-        (ex) =>
-          `${ex.rowNumber},"${ex.issueType.replace(/"/g, '""')}","${ex.accountOrRef.replace(/"/g, '""')}",${ex.status},"${ex.reason.replace(/"/g, '""')}"`
-      ),
+    const header = [
+      'Section',
+      'Row #',
+      'Issue Type',
+      'Account / Reference',
+      'Status',
+      'Details / Reason',
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+
+    const summaryEntries: Array<[string, string]> = [
+      ['Source File', fileName],
+      ['Total Records', String(rows.length)],
+      ['Total Debit', totalDebit.toFixed(2)],
+      ['Total Credit', totalCredit.toFixed(2)],
+      ['Difference', difference.toFixed(2)],
+      [
+        'Trial Balance Status',
+        hasLoadedData ? (isMatched ? 'Matched' : 'Unmatched') : 'No file loaded',
+      ],
+      ['Total Issues Found', String(exceptions.length)],
+      ['Needs Correction', String(currentNeedsCorrection)],
+      ['Reviewed', String(currentReviewed)],
     ];
 
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const summaryLines = summaryEntries.map(([metric, val]) =>
+      ['Summary', '', 'Metric', metric, '', val].map(escapeCsvCell).join(',')
+    );
+
+    const exceptionLines = exceptions.map((ex) =>
+      [
+        'Exception',
+        ex.rowNumber,
+        ex.issueType,
+        ex.accountOrRef,
+        ex.status,
+        ex.reason,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+
+    const csvContent = [header, ...summaryLines, ...exceptionLines].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -438,8 +470,6 @@ export default function HomePage() {
     a.click();
     URL.revokeObjectURL(url);
   };
-
-  const hasLoadedData = rows.length > 0 && !validationError;
 
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100 p-6 md:p-10">
