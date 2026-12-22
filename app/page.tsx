@@ -22,6 +22,7 @@ type ReconcileCategory =
   | 'Ambiguous Match';
 
 type ReconcileFilter = 'All' | ReconcileCategory;
+type ApprovalDecision = 'Pending' | 'Approved' | 'Rejected';
 
 interface LedgerRow {
   rowNumber: number;
@@ -72,6 +73,9 @@ interface ReconcileItem {
   reason: string;
   requiresManualReview: boolean;
   reviewStatus: ReviewStatus;
+  canApproveCorrection: boolean;
+  beforeSummary: string;
+  afterSummary: string;
 }
 
 interface ReconciliationSummary {
@@ -84,6 +88,17 @@ interface ReconciliationSummary {
   debitDiff: number;
   creditDiff: number;
   items: ReconcileItem[];
+}
+
+interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  proposalId: string;
+  category: ReconcileCategory;
+  matchKey: string;
+  decision: 'Approved' | 'Rejected';
+  beforeSummary: string;
+  afterSummary: string;
 }
 
 const TEMPLATE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
@@ -435,6 +450,9 @@ function runReconciliationEngine(
         reason: `Exact duplicate of QB Row ${first.rowNumber} — excluded from auto-matching.`,
         requiresManualReview: true,
         reviewStatus: 'Needs Correction',
+        canApproveCorrection: false,
+        beforeSummary: `QB Row #${r.rowNumber}: DR $${r.debit.toFixed(2)} / CR $${r.credit.toFixed(2)}`,
+        afterSummary: 'Manual Hold (No auto-delete; accountant review required)',
       });
     } else {
       seenQbSig.set(sig, r);
@@ -458,6 +476,9 @@ function runReconciliationEngine(
         reason: `Exact duplicate of Xero Row ${first.rowNumber} — excluded from auto-matching.`,
         requiresManualReview: true,
         reviewStatus: 'Needs Correction',
+        canApproveCorrection: false,
+        beforeSummary: `Xero Row #${r.rowNumber}: DR $${r.debit.toFixed(2)} / CR $${r.credit.toFixed(2)}`,
+        afterSummary: 'Manual Hold (No auto-delete; accountant review required)',
       });
     } else {
       seenXeroSig.set(sig, r);
@@ -497,6 +518,9 @@ function runReconciliationEngine(
           reason: `No corresponding record found in Xero (QB Row ${q.rowNumber}).`,
           requiresManualReview: true,
           reviewStatus: 'Needs Correction',
+          canApproveCorrection: true,
+          beforeSummary: `Missing in Xero (QB DR $${q.debit.toFixed(2)} / CR $${q.credit.toFixed(2)})`,
+          afterSummary: `Proposed Xero Import: ${cleanAccountDisplay(q.accountCode, q.accountName)} DR $${q.debit.toFixed(2)} / CR $${q.credit.toFixed(2)}`,
         });
       }
       return;
@@ -514,6 +538,9 @@ function runReconciliationEngine(
           reason: `No corresponding record found in QuickBooks (Xero Row ${x.rowNumber}).`,
           requiresManualReview: true,
           reviewStatus: 'Needs Correction',
+          canApproveCorrection: false,
+          beforeSummary: `Xero Row #${x.rowNumber}: DR $${x.debit.toFixed(2)} / CR $${x.credit.toFixed(2)}`,
+          afterSummary: 'Manual Review Required (Verify source export)',
         });
       }
       return;
@@ -533,6 +560,9 @@ function runReconciliationEngine(
         reason: `One-to-many or many-to-one reference group (QB rows: ${qGroup.map((r) => r.rowNumber).join(', ')}; Xero rows: ${xGroup.map((r) => r.rowNumber).join(', ')}) requires manual review.`,
         requiresManualReview: true,
         reviewStatus: 'Needs Correction',
+        canApproveCorrection: false,
+        beforeSummary: `QB ${qGroup.length} row(s) vs Xero ${xGroup.length} row(s)`,
+        afterSummary: 'Manual Hold (Ambiguous cardinality)',
       });
       return;
     }
@@ -573,17 +603,30 @@ function runReconciliationEngine(
         reason: `Exact match across Date, Account, Reference, Debit, and Credit (QB Row ${q.rowNumber} ↔ Xero Row ${x.rowNumber}).`,
         requiresManualReview: false,
         reviewStatus: 'Reviewed',
+        canApproveCorrection: false,
+        beforeSummary: `DR $${q.debit.toFixed(2)} / CR $${q.credit.toFixed(2)}`,
+        afterSummary: 'No change required',
       });
     } else {
       unmatchedRecords += 1;
       let category: ReconcileCategory = 'Amount Mismatch';
+      let beforeSummary = `Xero DR $${x.debit.toFixed(2)} / CR $${x.credit.toFixed(2)}`;
+      let afterSummary = `Proposed DR $${q.debit.toFixed(2)} / CR $${q.credit.toFixed(2)}`;
+
       if (amountDiff) {
         category = 'Amount Mismatch';
+        beforeSummary = `Xero DR $${x.debit.toFixed(2)} / CR $${x.credit.toFixed(2)}`;
+        afterSummary = `Proposed DR $${q.debit.toFixed(2)} / CR $${q.credit.toFixed(2)} (from QB Row #${q.rowNumber})`;
       } else if (codeDiff || nameDiff) {
         category = 'Account Mismatch';
+        beforeSummary = `Xero Account: ${cleanAccountDisplay(x.accountCode, x.accountName)}`;
+        afterSummary = `Proposed Account: ${cleanAccountDisplay(q.accountCode, q.accountName)} (from QB Row #${q.rowNumber})`;
       } else if (dateDiff) {
         category = 'Date Mismatch';
+        beforeSummary = `Xero Date: ${x.date}`;
+        afterSummary = `Proposed Date: ${normalizeDate(q.date)} (from QB Row #${q.rowNumber})`;
       }
+
       items.push({
         id: `diff-${q.rowNumber}-${x.rowNumber}`,
         category,
@@ -594,6 +637,9 @@ function runReconciliationEngine(
         reason: diffs.join(' • '),
         requiresManualReview: true,
         reviewStatus: 'Needs Correction',
+        canApproveCorrection: true,
+        beforeSummary,
+        afterSummary,
       });
     }
   });
@@ -639,6 +685,10 @@ export default function HomePage() {
   const [reconcileSearch, setReconcileSearch] = useState<string>('');
   const [reviewOverrides, setReviewOverrides] = useState<Record<string, ReviewStatus>>({});
 
+  // Human-approved correction workflow state (zero mutation of original CSV data)
+  const [approvalDecisions, setApprovalDecisions] = useState<Record<string, ApprovalDecision>>({});
+  const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
+
   const clearReconciliationState = (nextFileName: string) => {
     setFileName(nextFileName);
     setRows([]);
@@ -681,6 +731,8 @@ export default function HomePage() {
     setReconcileFilter('All');
     setReconcileSearch('');
     setReviewOverrides({});
+    setApprovalDecisions({});
+    setAuditLog([]);
   };
 
   const downloadTemplateCsv = () => {
@@ -791,6 +843,40 @@ export default function HomePage() {
     return runReconciliationEngine(qbSource.rows, xeroTarget.rows);
   }, [canReconcile, qbSource.rows, xeroTarget.rows]);
 
+  const proposalItems = useMemo(() => {
+    if (!reconciliation) return [];
+    return reconciliation.items.filter((item) => item.requiresManualReview);
+  }, [reconciliation]);
+
+  const approvalCounts = useMemo(() => {
+    let approved = 0;
+    let rejected = 0;
+    let pending = 0;
+    for (const item of proposalItems) {
+      const dec = approvalDecisions[item.id] ?? 'Pending';
+      if (dec === 'Approved') approved += 1;
+      else if (dec === 'Rejected') rejected += 1;
+      else pending += 1;
+    }
+    return { approved, rejected, pending };
+  }, [proposalItems, approvalDecisions]);
+
+  const recordDecision = (item: ReconcileItem, decision: 'Approved' | 'Rejected') => {
+    setApprovalDecisions((prev) => ({ ...prev, [item.id]: decision }));
+    setReviewOverrides((prev) => ({ ...prev, [item.id]: 'Reviewed' }));
+    const entry: AuditLogEntry = {
+      id: `${item.id}-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      proposalId: item.id,
+      category: item.category,
+      matchKey: item.matchKey,
+      decision,
+      beforeSummary: item.beforeSummary,
+      afterSummary: item.afterSummary,
+    };
+    setAuditLog((prev) => [entry, ...prev]);
+  };
+
   const filteredReconcileItems = useMemo(() => {
     if (!reconciliation) return [];
     const q = reconcileSearch.trim().toLowerCase();
@@ -852,6 +938,8 @@ export default function HomePage() {
       ['Total Issues Found', String(exceptions.length)],
       ['Needs Correction', String(currentNeedsCorrection)],
       ['Reviewed', String(currentReviewed)],
+      ['Correction Proposals Approved', String(approvalCounts.approved)],
+      ['Correction Proposals Rejected', String(approvalCounts.rejected)],
     ];
 
     const summaryLines = summaryEntries.map(([metric, val]) =>
@@ -871,7 +959,22 @@ export default function HomePage() {
         .join(',')
     );
 
-    const csvContent = [header, ...summaryLines, ...exceptionLines].join('\n');
+    const auditLines = auditLog.map((entry) =>
+      [
+        'Audit Log',
+        entry.timestamp,
+        entry.category,
+        entry.matchKey,
+        entry.decision,
+        `${entry.beforeSummary} -> ${entry.afterSummary}`,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+
+    const csvContent = [header, ...summaryLines, ...exceptionLines, ...auditLines].join(
+      '\n'
+    );
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1001,7 +1104,7 @@ export default function HomePage() {
               QuickBooks Desktop to Xero Migration Checker
             </h1>
             <p className="text-sm text-slate-400 mt-1">
-              Validate trial balance CSVs, compare Source vs. Target ledgers, and export audit summaries without uploading files.
+              Validate trial balance CSVs, reconcile Source vs. Target ledgers, review proposed corrections, and export audit summaries.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -1270,6 +1373,112 @@ export default function HomePage() {
                     )}
                   </tbody>
                 </table>
+              </div>
+
+              {/* Human-Approved Correction Workflow */}
+              <div className="pt-4 border-t border-slate-800 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div>
+                    <h3 className="text-base font-semibold text-white">
+                      Human-Approved Correction Proposals
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Original QuickBooks & Xero files are never mutated. Approve or reject proposed changes to record them in the Audit Log.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-xs">
+                    <span className="rounded-full bg-slate-800 border border-slate-700 px-3 py-1 text-slate-200">
+                      Pending: <strong>{approvalCounts.pending}</strong>
+                    </span>
+                    <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 text-emerald-300">
+                      Approved: <strong>{approvalCounts.approved}</strong>
+                    </span>
+                    <span className="rounded-full bg-rose-500/15 border border-rose-500/30 px-3 py-1 text-rose-300">
+                      Rejected: <strong>{approvalCounts.rejected}</strong>
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {proposalItems.map((item) => {
+                    const decision = approvalDecisions[item.id] ?? 'Pending';
+                    return (
+                      <div
+                        key={`prop-${item.id}`}
+                        className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${categoryBadgeClass(
+                              item.category
+                            )}`}
+                          >
+                            {item.category} • {item.matchKey}
+                          </span>
+                          <span
+                            className={`text-[11px] font-semibold ${
+                              decision === 'Approved'
+                                ? 'text-emerald-300'
+                                : decision === 'Rejected'
+                                ? 'text-rose-300'
+                                : 'text-amber-300'
+                            }`}
+                          >
+                            {decision}
+                          </span>
+                        </div>
+                        <div className="text-xs space-y-1 font-mono">
+                          <div className="text-slate-400">
+                            Before: <span className="text-slate-200">{item.beforeSummary}</span>
+                          </div>
+                          <div className="text-slate-400">
+                            After: <span className="text-indigo-200">{item.afterSummary}</span>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {item.canApproveCorrection && (
+                            <button
+                              type="button"
+                              onClick={() => recordDecision(item, 'Approved')}
+                              className="rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 px-3 py-1.5 text-xs font-medium text-emerald-200 cursor-pointer"
+                            >
+                              Approve Proposal
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => recordDecision(item, 'Rejected')}
+                            className="rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 px-3 py-1.5 text-xs font-medium text-rose-200 cursor-pointer"
+                          >
+                            {item.canApproveCorrection ? 'Reject' : 'Flag / Reject Hold'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Audit Log */}
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-2">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    Correction Audit Log ({auditLog.length} actions)
+                  </div>
+                  {auditLog.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      No approval or rejection actions recorded yet.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-slate-800/80 text-xs font-mono">
+                      {auditLog.map((entry) => (
+                        <li key={entry.id} className="py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                          <span className="text-slate-300">
+                            [{entry.timestamp}] <strong>{entry.decision}</strong> — {entry.category} ({entry.matchKey}): {entry.beforeSummary} → {entry.afterSummary}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               </div>
             </>
           )}
