@@ -11,6 +11,18 @@ type ReviewStatus = 'Needs Correction' | 'Reviewed';
 type StatusFilter = 'All' | ReviewStatus;
 type IssueFilter = 'All' | IssueType;
 
+type ReconcileCategory =
+  | 'Exact Match'
+  | 'Missing in Xero'
+  | 'Missing in QuickBooks'
+  | 'Amount Mismatch'
+  | 'Account Mismatch'
+  | 'Date Mismatch'
+  | 'Duplicate Record'
+  | 'Ambiguous Match';
+
+type ReconcileFilter = 'All' | ReconcileCategory;
+
 interface LedgerRow {
   rowNumber: number;
   date: string;
@@ -48,6 +60,30 @@ interface SourceFileState {
   difference: number;
   isMatched: boolean;
   error: string;
+}
+
+interface ReconcileItem {
+  id: string;
+  category: ReconcileCategory;
+  matchKey: string;
+  qbRow?: LedgerRow;
+  xeroRow?: LedgerRow;
+  differences: string[];
+  reason: string;
+  requiresManualReview: boolean;
+  reviewStatus: ReviewStatus;
+}
+
+interface ReconciliationSummary {
+  totalSourceRecords: number;
+  totalTargetRecords: number;
+  matchedRecords: number;
+  unmatchedRecords: number;
+  duplicateRecords: number;
+  ambiguousRecords: number;
+  debitDiff: number;
+  creditDiff: number;
+  items: ReconcileItem[];
 }
 
 const TEMPLATE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
@@ -142,6 +178,45 @@ function cleanAccountDisplay(code: string, name: string): string {
 function escapeCsvCell(value: string | number): string {
   const str = String(value ?? '');
   return `"${str.replace(/"/g, '""')}"`;
+}
+
+function normalizeText(value: string): string {
+  return (value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function normalizeDate(value: string): string {
+  const raw = (value || '').trim();
+  const isoMatch = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+  }
+  const dmyOrMdy = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyOrMdy) {
+    const p1 = Number(dmyOrMdy[1]);
+    const p2 = Number(dmyOrMdy[2]);
+    const year = dmyOrMdy[3];
+    if (p1 > 12) {
+      return `${year}-${String(p2).padStart(2, '0')}-${String(p1).padStart(2, '0')}`;
+    }
+    return `${year}-${String(p1).padStart(2, '0')}-${String(p2).padStart(2, '0')}`;
+  }
+  return normalizeText(raw);
+}
+
+function rowSignature(r: LedgerRow): string {
+  return [
+    normalizeDate(r.date),
+    normalizeText(r.accountCode),
+    normalizeText(r.reference),
+    r.debit.toFixed(2),
+    r.credit.toFixed(2),
+  ].join('|');
+}
+
+function rowRefKey(r: LedgerRow): string {
+  const ref = normalizeText(r.reference);
+  if (ref) return `${ref}|${r.debit > 0 ? 'DR' : 'CR'}`;
+  return `NO_REF|${normalizeDate(r.date)}|${normalizeText(r.accountCode)}|${r.debit.toFixed(2)}|${r.credit.toFixed(2)}`;
 }
 
 function analyzeCsv(csvText: string): CsvAnalysisResult {
@@ -336,6 +411,211 @@ function validateSourceText(text: string, label: string): SourceFileState {
   };
 }
 
+function runReconciliationEngine(
+  qbRows: LedgerRow[],
+  xeroRows: LedgerRow[]
+): ReconciliationSummary {
+  const items: ReconcileItem[] = [];
+  const qbDupRows = new Set<number>();
+  const xeroDupRows = new Set<number>();
+
+  const seenQbSig = new Map<string, LedgerRow>();
+  const uniqueQbRows: LedgerRow[] = [];
+  for (const r of qbRows) {
+    const sig = rowSignature(r);
+    const first = seenQbSig.get(sig);
+    if (first) {
+      qbDupRows.add(r.rowNumber);
+      items.push({
+        id: `qb-dup-${r.rowNumber}`,
+        category: 'Duplicate Record',
+        matchKey: r.reference || `Row ${r.rowNumber}`,
+        qbRow: r,
+        differences: ['Duplicate entry in QuickBooks source'],
+        reason: `Exact duplicate of QB Row ${first.rowNumber} — excluded from auto-matching.`,
+        requiresManualReview: true,
+        reviewStatus: 'Needs Correction',
+      });
+    } else {
+      seenQbSig.set(sig, r);
+      uniqueQbRows.push(r);
+    }
+  }
+
+  const seenXeroSig = new Map<string, LedgerRow>();
+  const uniqueXeroRows: LedgerRow[] = [];
+  for (const r of xeroRows) {
+    const sig = rowSignature(r);
+    const first = seenXeroSig.get(sig);
+    if (first) {
+      xeroDupRows.add(r.rowNumber);
+      items.push({
+        id: `xero-dup-${r.rowNumber}`,
+        category: 'Duplicate Record',
+        matchKey: r.reference || `Row ${r.rowNumber}`,
+        xeroRow: r,
+        differences: ['Duplicate entry in Xero target'],
+        reason: `Exact duplicate of Xero Row ${first.rowNumber} — excluded from auto-matching.`,
+        requiresManualReview: true,
+        reviewStatus: 'Needs Correction',
+      });
+    } else {
+      seenXeroSig.set(sig, r);
+      uniqueXeroRows.push(r);
+    }
+  }
+
+  const qbByKey = new Map<string, LedgerRow[]>();
+  const xeroByKey = new Map<string, LedgerRow[]>();
+  for (const r of uniqueQbRows) {
+    const k = rowRefKey(r);
+    qbByKey.set(k, [...(qbByKey.get(k) ?? []), r]);
+  }
+  for (const r of uniqueXeroRows) {
+    const k = rowRefKey(r);
+    xeroByKey.set(k, [...(xeroByKey.get(k) ?? []), r]);
+  }
+
+  const allKeys = new Set<string>([...qbByKey.keys(), ...xeroByKey.keys()]);
+  let matchedRecords = 0;
+  let unmatchedRecords = 0;
+  let ambiguousRecords = 0;
+
+  allKeys.forEach((key) => {
+    const qGroup = qbByKey.get(key) ?? [];
+    const xGroup = xeroByKey.get(key) ?? [];
+
+    if (qGroup.length > 0 && xGroup.length === 0) {
+      for (const q of qGroup) {
+        unmatchedRecords += 1;
+        items.push({
+          id: `missing-xero-${q.rowNumber}`,
+          category: 'Missing in Xero',
+          matchKey: q.reference || `Row ${q.rowNumber}`,
+          qbRow: q,
+          differences: ['Present in QuickBooks, missing in Xero'],
+          reason: `No corresponding record found in Xero (QB Row ${q.rowNumber}).`,
+          requiresManualReview: true,
+          reviewStatus: 'Needs Correction',
+        });
+      }
+      return;
+    }
+
+    if (xGroup.length > 0 && qGroup.length === 0) {
+      for (const x of xGroup) {
+        unmatchedRecords += 1;
+        items.push({
+          id: `missing-qb-${x.rowNumber}`,
+          category: 'Missing in QuickBooks',
+          matchKey: x.reference || `Row ${x.rowNumber}`,
+          xeroRow: x,
+          differences: ['Present in Xero, missing in QuickBooks'],
+          reason: `No corresponding record found in QuickBooks (Xero Row ${x.rowNumber}).`,
+          requiresManualReview: true,
+          reviewStatus: 'Needs Correction',
+        });
+      }
+      return;
+    }
+
+    if (qGroup.length > 1 || xGroup.length > 1) {
+      ambiguousRecords += Math.max(qGroup.length, xGroup.length);
+      items.push({
+        id: `ambiguous-${key}`,
+        category: 'Ambiguous Match',
+        matchKey: qGroup[0]?.reference || xGroup[0]?.reference || key,
+        qbRow: qGroup[0],
+        xeroRow: xGroup[0],
+        differences: [
+          `Cardinality: QB ${qGroup.length} row(s) vs Xero ${xGroup.length} row(s)`,
+        ],
+        reason: `One-to-many or many-to-one reference group (QB rows: ${qGroup.map((r) => r.rowNumber).join(', ')}; Xero rows: ${xGroup.map((r) => r.rowNumber).join(', ')}) requires manual review.`,
+        requiresManualReview: true,
+        reviewStatus: 'Needs Correction',
+      });
+      return;
+    }
+
+    const q = qGroup[0];
+    const x = xGroup[0];
+    const diffs: string[] = [];
+
+    const amountDiff =
+      Math.abs(q.debit - x.debit) >= 0.01 || Math.abs(q.credit - x.credit) >= 0.01;
+    const codeDiff = normalizeText(q.accountCode) !== normalizeText(x.accountCode);
+    const nameDiff = normalizeText(q.accountName) !== normalizeText(x.accountName);
+    const dateDiff = normalizeDate(q.date) !== normalizeDate(x.date);
+
+    if (amountDiff) {
+      diffs.push(
+        `Amount: QB DR $${q.debit.toFixed(2)}/CR $${q.credit.toFixed(2)} vs Xero DR $${x.debit.toFixed(2)}/CR $${x.credit.toFixed(2)}`
+      );
+    }
+    if (codeDiff || nameDiff) {
+      diffs.push(
+        `Account: QB ${cleanAccountDisplay(q.accountCode, q.accountName)} vs Xero ${cleanAccountDisplay(x.accountCode, x.accountName)}`
+      );
+    }
+    if (dateDiff) {
+      diffs.push(`Date: QB ${q.date} vs Xero ${x.date}`);
+    }
+
+    if (diffs.length === 0) {
+      matchedRecords += 1;
+      items.push({
+        id: `exact-${q.rowNumber}-${x.rowNumber}`,
+        category: 'Exact Match',
+        matchKey: q.reference || `Row ${q.rowNumber}`,
+        qbRow: q,
+        xeroRow: x,
+        differences: [],
+        reason: `Exact match across Date, Account, Reference, Debit, and Credit (QB Row ${q.rowNumber} ↔ Xero Row ${x.rowNumber}).`,
+        requiresManualReview: false,
+        reviewStatus: 'Reviewed',
+      });
+    } else {
+      unmatchedRecords += 1;
+      let category: ReconcileCategory = 'Amount Mismatch';
+      if (amountDiff) {
+        category = 'Amount Mismatch';
+      } else if (codeDiff || nameDiff) {
+        category = 'Account Mismatch';
+      } else if (dateDiff) {
+        category = 'Date Mismatch';
+      }
+      items.push({
+        id: `diff-${q.rowNumber}-${x.rowNumber}`,
+        category,
+        matchKey: q.reference || `Row ${q.rowNumber}`,
+        qbRow: q,
+        xeroRow: x,
+        differences: diffs,
+        reason: diffs.join(' • '),
+        requiresManualReview: true,
+        reviewStatus: 'Needs Correction',
+      });
+    }
+  });
+
+  const qbDr = qbRows.reduce((s, r) => s + r.debit, 0);
+  const qbCr = qbRows.reduce((s, r) => s + r.credit, 0);
+  const xDr = xeroRows.reduce((s, r) => s + r.debit, 0);
+  const xCr = xeroRows.reduce((s, r) => s + r.credit, 0);
+
+  return {
+    totalSourceRecords: qbRows.length,
+    totalTargetRecords: xeroRows.length,
+    matchedRecords,
+    unmatchedRecords,
+    duplicateRecords: qbDupRows.size + xeroDupRows.size,
+    ambiguousRecords,
+    debitDiff: Number((qbDr - xDr).toFixed(2)),
+    creditDiff: Number((qbCr - xCr).toFixed(2)),
+    items,
+  };
+}
+
 export default function HomePage() {
   const [fileName, setFileName] = useState<string>('No file loaded');
   const [rows, setRows] = useState<LedgerRow[]>([]);
@@ -353,6 +633,11 @@ export default function HomePage() {
   // Dual-file import module state (Source: QuickBooks Desktop, Target: Xero)
   const [qbSource, setQbSource] = useState<SourceFileState>(EMPTY_SOURCE_STATE);
   const [xeroTarget, setXeroTarget] = useState<SourceFileState>(EMPTY_SOURCE_STATE);
+
+  // Reconciliation engine filters & manual review overrides
+  const [reconcileFilter, setReconcileFilter] = useState<ReconcileFilter>('All');
+  const [reconcileSearch, setReconcileSearch] = useState<string>('');
+  const [reviewOverrides, setReviewOverrides] = useState<Record<string, ReviewStatus>>({});
 
   const clearReconciliationState = (nextFileName: string) => {
     setFileName(nextFileName);
@@ -393,6 +678,9 @@ export default function HomePage() {
     setValidationError('');
     setQbSource(EMPTY_SOURCE_STATE);
     setXeroTarget(EMPTY_SOURCE_STATE);
+    setReconcileFilter('All');
+    setReconcileSearch('');
+    setReviewOverrides({});
   };
 
   const downloadTemplateCsv = () => {
@@ -491,6 +779,45 @@ export default function HomePage() {
   }, [exceptions, statusFilter, issueFilter, searchQuery]);
 
   const hasLoadedData = rows.length > 0 && !validationError;
+
+  const canReconcile =
+    qbSource.rows.length > 0 &&
+    !qbSource.error &&
+    xeroTarget.rows.length > 0 &&
+    !xeroTarget.error;
+
+  const reconciliation = useMemo(() => {
+    if (!canReconcile) return null;
+    return runReconciliationEngine(qbSource.rows, xeroTarget.rows);
+  }, [canReconcile, qbSource.rows, xeroTarget.rows]);
+
+  const filteredReconcileItems = useMemo(() => {
+    if (!reconciliation) return [];
+    const q = reconcileSearch.trim().toLowerCase();
+    return reconciliation.items.filter((item) => {
+      const matchesCat =
+        reconcileFilter === 'All' || item.category === reconcileFilter;
+      const qbText = item.qbRow
+        ? `${item.qbRow.rowNumber} ${item.qbRow.accountCode} ${item.qbRow.accountName} ${item.qbRow.reference} ${item.qbRow.date}`
+        : '';
+      const xeroText = item.xeroRow
+        ? `${item.xeroRow.rowNumber} ${item.xeroRow.accountCode} ${item.xeroRow.accountName} ${item.xeroRow.reference} ${item.xeroRow.date}`
+        : '';
+      const matchesQuery =
+        !q ||
+        item.matchKey.toLowerCase().includes(q) ||
+        item.reason.toLowerCase().includes(q) ||
+        qbText.toLowerCase().includes(q) ||
+        xeroText.toLowerCase().includes(q);
+      return matchesCat && matchesQuery;
+    });
+  }, [reconciliation, reconcileFilter, reconcileSearch]);
+
+  const toggleReconcileReview = (id: string, current: ReviewStatus) => {
+    const next: ReviewStatus =
+      current === 'Reviewed' ? 'Needs Correction' : 'Reviewed';
+    setReviewOverrides((prev) => ({ ...prev, [id]: next }));
+  };
 
   const downloadReport = () => {
     const currentNeedsCorrection = exceptions.filter(
@@ -648,6 +975,18 @@ export default function HomePage() {
     );
   };
 
+  const categoryBadgeClass = (cat: ReconcileCategory) => {
+    switch (cat) {
+      case 'Exact Match':
+        return 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+      case 'Duplicate Record':
+      case 'Ambiguous Match':
+        return 'bg-amber-500/15 text-amber-300 border border-amber-500/30';
+      default:
+        return 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
+    }
+  };
+
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100 p-6 md:p-10">
       <div className="max-w-6xl mx-auto space-y-6">
@@ -662,7 +1001,7 @@ export default function HomePage() {
               QuickBooks Desktop to Xero Migration Checker
             </h1>
             <p className="text-sm text-slate-400 mt-1">
-              Validate trial balance CSVs, catch migration exceptions, and export audit summaries without uploading files.
+              Validate trial balance CSVs, compare Source vs. Target ledgers, and export audit summaries without uploading files.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -697,7 +1036,7 @@ export default function HomePage() {
           </div>
         </div>
 
-        {/* Dual-File Import Module (Phase 2) */}
+        {/* Dual-File Import Module */}
         <section className="space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
@@ -705,7 +1044,7 @@ export default function HomePage() {
                 Dual-File Import Module (Source vs. Target)
               </h2>
               <p className="text-xs text-slate-400">
-                Upload and validate QuickBooks Desktop (Source) and Xero (Target) CSVs independently before comparison.
+                Upload and validate QuickBooks Desktop (Source) and Xero (Target) CSVs independently before reconciliation.
               </p>
             </div>
             <button
@@ -737,6 +1076,203 @@ export default function HomePage() {
               'Load Xero Sample'
             )}
           </div>
+        </section>
+
+        {/* Core Reconciliation Engine Dashboard & Side-by-Side Comparison */}
+        <section className="rounded-xl bg-slate-900 border border-slate-800 overflow-hidden space-y-5 p-5">
+          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 border-b border-slate-800 pb-4">
+            <div>
+              <h2 className="text-lg font-semibold text-white">
+                Reconciliation Engine (QuickBooks vs. Xero)
+              </h2>
+              <p className="text-xs text-slate-400">
+                Advisory comparison only — does not guarantee accounting accuracy or auto-modify records. Human review required for exceptions.
+              </p>
+            </div>
+            <span className="rounded-full bg-slate-800 border border-slate-700 px-3 py-1 text-xs font-medium text-slate-300 w-fit">
+              {reconciliation ? 'Comparison Ready' : 'Awaiting Both Valid Files'}
+            </span>
+          </div>
+
+          {!reconciliation ? (
+            <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-6 text-center text-sm text-slate-400">
+              Load or upload valid CSV files in both <strong>QuickBooks Desktop (Source)</strong> and <strong>Xero (Target)</strong> slots above to run reconciliation.
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3">
+                  <div className="text-[11px] text-slate-400">QB Records</div>
+                  <div className="text-base font-bold text-white">{reconciliation.totalSourceRecords}</div>
+                </div>
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3">
+                  <div className="text-[11px] text-slate-400">Xero Records</div>
+                  <div className="text-base font-bold text-white">{reconciliation.totalTargetRecords}</div>
+                </div>
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3">
+                  <div className="text-[11px] text-slate-400">Exact Matches</div>
+                  <div className="text-base font-bold text-emerald-300">{reconciliation.matchedRecords}</div>
+                </div>
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3">
+                  <div className="text-[11px] text-slate-400">Unmatched</div>
+                  <div className="text-base font-bold text-rose-300">{reconciliation.unmatchedRecords}</div>
+                </div>
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3">
+                  <div className="text-[11px] text-slate-400">Duplicates</div>
+                  <div className="text-base font-bold text-amber-300">{reconciliation.duplicateRecords}</div>
+                </div>
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3">
+                  <div className="text-[11px] text-slate-400">Ambiguous</div>
+                  <div className="text-base font-bold text-amber-300">{reconciliation.ambiguousRecords}</div>
+                </div>
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3">
+                  <div className="text-[11px] text-slate-400">Debit Diff</div>
+                  <div className="text-base font-bold text-white">${reconciliation.debitDiff.toFixed(2)}</div>
+                </div>
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3">
+                  <div className="text-[11px] text-slate-400">Credit Diff</div>
+                  <div className="text-base font-bold text-white">${reconciliation.creditDiff.toFixed(2)}</div>
+                </div>
+              </div>
+
+              <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      'All',
+                      'Exact Match',
+                      'Missing in Xero',
+                      'Missing in QuickBooks',
+                      'Amount Mismatch',
+                      'Account Mismatch',
+                      'Date Mismatch',
+                      'Duplicate Record',
+                      'Ambiguous Match',
+                    ] as ReconcileFilter[]
+                  ).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setReconcileFilter(cat)}
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                        reconcileFilter === cat
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={reconcileSearch}
+                  onChange={(e) => setReconcileSearch(e.target.value)}
+                  placeholder="Search ref, row #, account..."
+                  className="rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+                />
+              </div>
+
+              <div className="overflow-x-auto border border-slate-800 rounded-lg">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-950 text-slate-400 uppercase">
+                    <tr>
+                      <th className="py-3 px-3">Category</th>
+                      <th className="py-3 px-3">QuickBooks (Source)</th>
+                      <th className="py-3 px-3">Xero (Target)</th>
+                      <th className="py-3 px-3">Differences & Audit Notes</th>
+                      <th className="py-3 px-3">Human Review</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800">
+                    {filteredReconcileItems.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-6 px-4 text-center text-slate-400">
+                          No reconciliation items match the active filter or search.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredReconcileItems.map((item) => {
+                        const effectiveStatus: ReviewStatus =
+                          reviewOverrides[item.id] ?? item.reviewStatus;
+                        return (
+                          <tr key={item.id} className="hover:bg-slate-800/40 align-top">
+                            <td className="py-3 px-3 whitespace-nowrap">
+                              <span
+                                className={`inline-block rounded-full px-2.5 py-1 text-[11px] font-semibold ${categoryBadgeClass(
+                                  item.category
+                                )}`}
+                              >
+                                {item.category}
+                              </span>
+                            </td>
+                            <td className="py-3 px-3 font-mono text-slate-200">
+                              {item.qbRow ? (
+                                <div>
+                                  <div className="text-white font-semibold">
+                                    Row #{item.qbRow.rowNumber} • {item.qbRow.reference || 'N/A'}
+                                  </div>
+                                  <div className="text-slate-400">
+                                    {cleanAccountDisplay(item.qbRow.accountCode, item.qbRow.accountName)}
+                                  </div>
+                                  <div className="text-slate-300">
+                                    {item.qbRow.date} | DR ${item.qbRow.debit.toFixed(2)} / CR ${item.qbRow.credit.toFixed(2)}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-slate-500">—</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 font-mono text-slate-200">
+                              {item.xeroRow ? (
+                                <div>
+                                  <div className="text-white font-semibold">
+                                    Row #{item.xeroRow.rowNumber} • {item.xeroRow.reference || 'N/A'}
+                                  </div>
+                                  <div className="text-slate-400">
+                                    {cleanAccountDisplay(item.xeroRow.accountCode, item.xeroRow.accountName)}
+                                  </div>
+                                  <div className="text-slate-300">
+                                    {item.xeroRow.date} | DR ${item.xeroRow.debit.toFixed(2)} / CR ${item.xeroRow.credit.toFixed(2)}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-slate-500">—</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-slate-300 max-w-sm">
+                              {item.differences.length > 0 ? (
+                                <ul className="list-disc list-inside space-y-0.5 text-amber-200">
+                                  {item.differences.map((d, idx) => (
+                                    <li key={idx}>{d}</li>
+                                  ))}
+                                </ul>
+                              ) : (
+                                <span className="text-emerald-300">{item.reason}</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => toggleReconcileReview(item.id, effectiveStatus)}
+                                className={`rounded-full px-3 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                                  effectiveStatus === 'Reviewed'
+                                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                }`}
+                              >
+                                {effectiveStatus}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
         </section>
 
         {/* Single-File Upload Zone */}
