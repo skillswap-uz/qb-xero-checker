@@ -40,10 +40,20 @@ interface CsvAnalysisResult {
   exceptions: ExceptionItem[];
 }
 
+interface SourceFileState {
+  fileName: string;
+  rows: LedgerRow[];
+  totalDebit: number;
+  totalCredit: number;
+  difference: number;
+  isMatched: boolean;
+  error: string;
+}
+
 const TEMPLATE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00`;
 
-const SAMPLE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
+const SAMPLE_QB_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00
 2026-01-06,2000,Accounts Payable,BILL-201,0.00,15000.00
 2026-01-08,4000,Consulting Income,INV-301,0.00,25000.00
@@ -55,6 +65,28 @@ const SAMPLE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-12,1000,Business Checking,JE-2026-09,0.00,3240.00
 2026-01-14,,Office Supplies,EXP-4012,450.00,0.00
 2026-01-14,1000,Business Checking,EXP-4012,0.00,450.00`;
+
+const SAMPLE_XERO_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
+2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00
+2026-01-06,2000,Accounts Payable,BILL-201,0.00,15000.00
+2026-01-08,4000,Consulting Income,INV-301,0.00,25000.00
+2026-01-08,1000,Business Checking,INV-301,25000.00,0.00
+2026-01-10,6100,Software & Subscriptions,INV-8841,1250.00,0.00
+2026-01-10,1000,Business Checking,INV-8841,0.00,1250.00
+2026-01-12,1500,Office Equipment,JE-2026-09,3420.00,0.00
+2026-01-12,1000,Business Checking,JE-2026-09,0.00,3420.00
+2026-01-14,6200,Office Supplies,EXP-4012,450.00,0.00
+2026-01-14,1000,Business Checking,EXP-4012,0.00,450.00`;
+
+const EMPTY_SOURCE_STATE: SourceFileState = {
+  fileName: 'No file loaded',
+  rows: [],
+  totalDebit: 0,
+  totalCredit: 0,
+  difference: 0,
+  isMatched: false,
+  error: '',
+};
 
 const EMPTY_RESULT: CsvAnalysisResult = {
   rows: [],
@@ -284,6 +316,26 @@ function analyzeCsv(csvText: string): CsvAnalysisResult {
   return { rows, totalDebit, totalCredit, difference, isMatched, exceptions };
 }
 
+function validateSourceText(text: string, label: string): SourceFileState {
+  const result = analyzeCsv(text);
+  if (result.error) {
+    return {
+      ...EMPTY_SOURCE_STATE,
+      fileName: label,
+      error: result.error,
+    };
+  }
+  return {
+    fileName: label,
+    rows: result.rows,
+    totalDebit: result.totalDebit,
+    totalCredit: result.totalCredit,
+    difference: result.difference,
+    isMatched: result.isMatched,
+    error: '',
+  };
+}
+
 export default function HomePage() {
   const [fileName, setFileName] = useState<string>('No file loaded');
   const [rows, setRows] = useState<LedgerRow[]>([]);
@@ -297,6 +349,10 @@ export default function HomePage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('All');
   const [issueFilter, setIssueFilter] = useState<IssueFilter>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
+
+  // Dual-file import module state (Source: QuickBooks Desktop, Target: Xero)
+  const [qbSource, setQbSource] = useState<SourceFileState>(EMPTY_SOURCE_STATE);
+  const [xeroTarget, setXeroTarget] = useState<SourceFileState>(EMPTY_SOURCE_STATE);
 
   const clearReconciliationState = (nextFileName: string) => {
     setFileName(nextFileName);
@@ -335,6 +391,8 @@ export default function HomePage() {
   const resetAll = () => {
     clearReconciliationState('No file loaded');
     setValidationError('');
+    setQbSource(EMPTY_SOURCE_STATE);
+    setXeroTarget(EMPTY_SOURCE_STATE);
   };
 
   const downloadTemplateCsv = () => {
@@ -366,6 +424,31 @@ export default function HomePage() {
     reader.onload = (e) => {
       const content = String(e.target?.result ?? '');
       loadCsvText(content, file.name);
+    };
+    reader.readAsText(file);
+  };
+
+  const handleDualFile = (target: 'qb' | 'xero', file?: File) => {
+    if (!file) return;
+    const setter = target === 'qb' ? setQbSource : setXeroTarget;
+    const isCsv =
+      file.name.toLowerCase().endsWith('.csv') ||
+      file.type === 'text/csv' ||
+      file.type === '';
+
+    if (!isCsv) {
+      setter({
+        ...EMPTY_SOURCE_STATE,
+        fileName: file.name,
+        error: `Invalid file type for "${file.name}". Please upload a .csv file.`,
+      });
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const content = String(e.target?.result ?? '');
+      setter(validateSourceText(content, file.name));
     };
     reader.readAsText(file);
   };
@@ -471,6 +554,100 @@ export default function HomePage() {
     URL.revokeObjectURL(url);
   };
 
+  const renderDualSlot = (
+    title: string,
+    subtitle: string,
+    state: SourceFileState,
+    onFileChange: (file?: File) => void,
+    onLoadSample: () => void,
+    sampleLabel: string
+  ) => {
+    const hasValidData = state.rows.length > 0 && !state.error;
+    return (
+      <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white">{title}</h3>
+            <p className="text-xs text-slate-400">{subtitle}</p>
+          </div>
+          {hasValidData ? (
+            <span
+              className={`rounded-full px-3 py-1 text-xs font-semibold w-fit ${
+                state.isMatched
+                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                  : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+              }`}
+            >
+              {state.isMatched ? 'Balanced' : 'Imbalanced'}
+            </span>
+          ) : (
+            <span className="rounded-full px-3 py-1 text-xs font-semibold bg-slate-800 text-slate-400 border border-slate-700 w-fit">
+              {state.error ? 'Invalid File' : 'No file loaded'}
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3.5 py-2 text-xs font-medium text-white cursor-pointer">
+            Choose CSV File
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              className="hidden"
+              onChange={(e) => onFileChange(e.target.files?.[0])}
+            />
+          </label>
+          <button
+            type="button"
+            onClick={onLoadSample}
+            className="rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 cursor-pointer"
+          >
+            {sampleLabel}
+          </button>
+          <span className="text-xs text-slate-400 truncate">
+            {state.fileName} ({state.rows.length} rows)
+          </span>
+        </div>
+
+        {state.error && (
+          <div
+            role="alert"
+            className="rounded-lg bg-rose-500/15 border border-rose-500/40 px-3.5 py-2.5 text-xs font-medium text-rose-200"
+          >
+            {state.error}
+          </div>
+        )}
+
+        <div className="grid grid-cols-4 gap-2.5 pt-2 border-t border-slate-800/80">
+          <div>
+            <div className="text-[11px] text-slate-400">Records</div>
+            <div className="text-sm font-bold text-white">
+              {hasValidData ? state.rows.length : '—'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-slate-400">Total Debit</div>
+            <div className="text-sm font-bold text-white">
+              {hasValidData ? `$${state.totalDebit.toFixed(2)}` : '—'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-slate-400">Total Credit</div>
+            <div className="text-sm font-bold text-white">
+              {hasValidData ? `$${state.totalCredit.toFixed(2)}` : '—'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-slate-400">Difference</div>
+            <div className="text-sm font-bold text-amber-300">
+              {hasValidData ? `$${state.difference.toFixed(2)}` : '—'}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100 p-6 md:p-10">
       <div className="max-w-6xl mx-auto space-y-6">
@@ -491,7 +668,7 @@ export default function HomePage() {
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
-              onClick={() => loadCsvText(SAMPLE_CSV, 'sample-qb-to-xero-trial-balance.csv')}
+              onClick={() => loadCsvText(SAMPLE_QB_CSV, 'sample-qb-to-xero-trial-balance.csv')}
               className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-4 py-2.5 text-sm font-medium text-white transition cursor-pointer"
             >
               Load Sample QB-to-Xero CSV
@@ -520,7 +697,49 @@ export default function HomePage() {
           </div>
         </div>
 
-        {/* Upload Zone */}
+        {/* Dual-File Import Module (Phase 2) */}
+        <section className="space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-white">
+                Dual-File Import Module (Source vs. Target)
+              </h2>
+              <p className="text-xs text-slate-400">
+                Upload and validate QuickBooks Desktop (Source) and Xero (Target) CSVs independently before comparison.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setQbSource(validateSourceText(SAMPLE_QB_CSV, 'sample-qb-source.csv'));
+                setXeroTarget(validateSourceText(SAMPLE_XERO_CSV, 'sample-xero-target.csv'));
+              }}
+              className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3.5 py-1.5 text-xs font-medium text-slate-200 cursor-pointer w-fit"
+            >
+              Load Both Sample Files
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {renderDualSlot(
+              'QuickBooks Desktop (Source Data)',
+              'Old system trial balance CSV',
+              qbSource,
+              (f) => handleDualFile('qb', f),
+              () => setQbSource(validateSourceText(SAMPLE_QB_CSV, 'sample-qb-source.csv')),
+              'Load QB Sample'
+            )}
+            {renderDualSlot(
+              'Xero (Target Data)',
+              'New system trial balance CSV',
+              xeroTarget,
+              (f) => handleDualFile('xero', f),
+              () => setXeroTarget(validateSourceText(SAMPLE_XERO_CSV, 'sample-xero-target.csv')),
+              'Load Xero Sample'
+            )}
+          </div>
+        </section>
+
+        {/* Single-File Upload Zone */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
