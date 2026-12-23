@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 
 type IssueType =
   | 'Duplicate'
@@ -23,6 +23,49 @@ type ReconcileCategory =
 
 type ReconcileFilter = 'All' | ReconcileCategory;
 type ApprovalDecision = 'Pending' | 'Approved' | 'Rejected';
+
+type CanonicalField =
+  | 'date'
+  | 'accountCode'
+  | 'accountName'
+  | 'reference'
+  | 'debit'
+  | 'credit';
+
+type MappingConfidence = 'High' | 'Medium' | 'Low';
+
+interface CanonicalFieldMeta {
+  key: CanonicalField;
+  label: string;
+  required: boolean;
+  aliases: string[];
+}
+
+interface ColumnMappingSuggestion {
+  field: CanonicalField;
+  label: string;
+  required: boolean;
+  selectedHeader: string;
+  confidence: MappingConfidence;
+  reason: string;
+  sampleValues: string[];
+  typeWarning: string;
+}
+
+interface SchemaProfile {
+  headers: string[];
+  rawRows: string[][];
+  mappings: Record<CanonicalField, ColumnMappingSuggestion>;
+  unmappedHeaders: string[];
+  approved: boolean;
+}
+
+interface SavedMappingTemplate {
+  id: string;
+  name: string;
+  qbMap: Record<CanonicalField, string>;
+  xeroMap: Record<CanonicalField, string>;
+}
 
 interface LedgerRow {
   rowNumber: number;
@@ -55,6 +98,7 @@ interface CsvAnalysisResult {
 
 interface SourceFileState {
   fileName: string;
+  rawText: string;
   rows: LedgerRow[];
   totalDebit: number;
   totalCredit: number;
@@ -101,6 +145,47 @@ interface AuditLogEntry {
   afterSummary: string;
 }
 
+const CANONICAL_FIELDS: CanonicalFieldMeta[] = [
+  {
+    key: 'date',
+    label: 'Transaction Date',
+    required: true,
+    aliases: ['date', 'txn date', 'transaction date', 'posting date', 'entry date', 'journal date'],
+  },
+  {
+    key: 'accountCode',
+    label: 'Account Code',
+    required: true,
+    aliases: ['account code', 'acct code', 'account no', 'account number', 'acct #', 'code', 'gl code', 'nominal code'],
+  },
+  {
+    key: 'accountName',
+    label: 'Account Name',
+    required: true,
+    aliases: ['account name', 'account', 'acct name', 'description', 'ledger account', 'name'],
+  },
+  {
+    key: 'reference',
+    label: 'Reference',
+    required: true,
+    aliases: ['reference', 'ref', 'ref #', 'ref no', 'doc num', 'journal no', 'invoice', 'memo', 'number'],
+  },
+  {
+    key: 'debit',
+    label: 'Debit Amount',
+    required: true,
+    aliases: ['debit', 'dr', 'debit amount', 'dr amount', 'debits'],
+  },
+  {
+    key: 'credit',
+    label: 'Credit Amount',
+    required: true,
+    aliases: ['credit', 'cr', 'credit amount', 'cr amount', 'credits'],
+  },
+];
+
+const SCHEMA_TEMPLATE_STORAGE_KEY = 'ledgerly_schema_templates_v1';
+
 const TEMPLATE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00`;
 
@@ -131,6 +216,7 @@ const SAMPLE_XERO_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 
 const EMPTY_SOURCE_STATE: SourceFileState = {
   fileName: 'No file loaded',
+  rawText: '',
   rows: [],
   totalDebit: 0,
   totalCredit: 0,
@@ -218,23 +304,130 @@ function normalizeDate(value: string): string {
   return normalizeText(raw);
 }
 
-function rowSignature(r: LedgerRow): string {
-  return [
-    normalizeDate(r.date),
-    normalizeText(r.accountCode),
-    normalizeText(r.reference),
-    r.debit.toFixed(2),
-    r.credit.toFixed(2),
-  ].join('|');
+function looksLikeDate(value: string): boolean {
+  const v = (value || '').trim();
+  return (
+    /^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(v) ||
+    /^\d{1,2}[-/]\d{1,2}[-/]\d{4}$/.test(v)
+  );
 }
 
-function rowRefKey(r: LedgerRow): string {
-  const ref = normalizeText(r.reference);
-  if (ref) return `${ref}|${r.debit > 0 ? 'DR' : 'CR'}`;
-  return `NO_REF|${normalizeDate(r.date)}|${normalizeText(r.accountCode)}|${r.debit.toFixed(2)}|${r.credit.toFixed(2)}`;
+function evaluateFieldTypeWarning(
+  field: CanonicalField,
+  samples: string[]
+): string {
+  const nonEmpty = samples.filter((s) => s.trim() !== '');
+  if (nonEmpty.length === 0) return '';
+
+  if (field === 'debit' || field === 'credit') {
+    const numericCount = nonEmpty.filter((s) => parseStrictNumber(s) !== null).length;
+    if (numericCount < nonEmpty.length) {
+      return 'Incompatible type: expected numeric currency values.';
+    }
+  }
+  if (field === 'date') {
+    const dateCount = nonEmpty.filter((s) => looksLikeDate(s)).length;
+    if (dateCount < Math.ceil(nonEmpty.length / 2)) {
+      return 'Format warning: sample values do not look like standard dates.';
+    }
+  }
+  return '';
 }
 
-function analyzeCsv(csvText: string): CsvAnalysisResult {
+function buildSchemaProfile(
+  csvText: string,
+  overrideMap?: Partial<Record<CanonicalField, string>>,
+  approved = false
+): SchemaProfile | null {
+  const lines = (csvText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 2) return null;
+
+  const headers = splitCsvLine(lines[0]);
+  const rawRows = lines.slice(1).map((l) => splitCsvLine(l));
+  const usedHeaders = new Set<string>();
+  const mappings = {} as Record<CanonicalField, ColumnMappingSuggestion>;
+
+  for (const meta of CANONICAL_FIELDS) {
+    let bestHeader = '';
+    let bestConfidence: MappingConfidence = 'Low';
+    let reason = 'No automatic header match found.';
+
+    const requested = overrideMap?.[meta.key];
+    if (requested && headers.includes(requested)) {
+      bestHeader = requested;
+      bestConfidence = 'High';
+      reason = 'Manually selected or loaded from template.';
+    } else {
+      const lowerHeaders = headers.map((h) => normalizeText(h));
+      for (const alias of meta.aliases) {
+        const exactIdx = lowerHeaders.findIndex((h) => h === alias);
+        if (exactIdx >= 0 && !usedHeaders.has(headers[exactIdx])) {
+          bestHeader = headers[exactIdx];
+          bestConfidence = 'High';
+          reason = `Exact alias match ("${alias}").`;
+          break;
+        }
+      }
+      if (!bestHeader) {
+        for (const alias of meta.aliases) {
+          const partialIdx = lowerHeaders.findIndex(
+            (h) => h.includes(alias) && !usedHeaders.has(headers[lowerHeaders.indexOf(h)])
+          );
+          if (partialIdx >= 0) {
+            bestHeader = headers[partialIdx];
+            bestConfidence = 'Medium';
+            reason = `Partial alias match ("${alias}").`;
+            break;
+          }
+        }
+      }
+      if (!bestHeader && (meta.key === 'debit' || meta.key === 'credit')) {
+        const numIdx = headers.findIndex((h, idx) => {
+          if (usedHeaders.has(h)) return false;
+          const vals = rawRows.slice(0, 5).map((r) => r[idx] ?? '');
+          return vals.some((v) => parseStrictNumber(v) !== null && parseStrictNumber(v)! > 0);
+        });
+        if (numIdx >= 0) {
+          bestHeader = headers[numIdx];
+          bestConfidence = 'Low';
+          reason = 'Inferred from numeric sample values; verify manually.';
+        }
+      }
+    }
+
+    if (bestHeader) usedHeaders.add(bestHeader);
+    const colIdx = bestHeader ? headers.indexOf(bestHeader) : -1;
+    const sampleValues =
+      colIdx >= 0
+        ? rawRows.slice(0, 3).map((r) => r[colIdx] ?? '').filter((v) => v !== '')
+        : [];
+    const typeWarning = bestHeader
+      ? evaluateFieldTypeWarning(meta.key, sampleValues)
+      : '';
+
+    mappings[meta.key] = {
+      field: meta.key,
+      label: meta.label,
+      required: meta.required,
+      selectedHeader: bestHeader,
+      confidence: bestConfidence,
+      reason,
+      sampleValues,
+      typeWarning,
+    };
+  }
+
+  const unmappedHeaders = headers.filter((h) => !usedHeaders.has(h));
+  return { headers, rawRows, mappings, unmappedHeaders, approved };
+}
+
+function analyzeCsvWithMapping(
+  csvText: string,
+  customMap?: Partial<Record<CanonicalField, string>>
+): CsvAnalysisResult {
   if (!csvText || !csvText.trim()) {
     return {
       ...EMPTY_RESULT,
@@ -255,16 +448,26 @@ function analyzeCsv(csvText: string): CsvAnalysisResult {
     };
   }
 
-  const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
+  const rawHeaders = splitCsvLine(lines[0]);
+  const headers = rawHeaders.map((h) => h.toLowerCase());
   const findCol = (names: string[]) =>
     headers.findIndex((h) => names.some((n) => h.includes(n)));
 
-  const dateIdx = findCol(['date']);
-  const codeIdx = findCol(['code', 'acct']);
-  const nameIdx = findCol(['account', 'name', 'desc']);
-  const refIdx = findCol(['ref', 'num', 'memo']);
-  const debitIdx = findCol(['debit', 'dr']);
-  const creditIdx = findCol(['credit', 'cr']);
+  const resolveIdx = (field: CanonicalField, fallbackNames: string[]) => {
+    const mappedHeader = customMap?.[field];
+    if (mappedHeader) {
+      const idx = rawHeaders.indexOf(mappedHeader);
+      if (idx >= 0) return idx;
+    }
+    return findCol(fallbackNames);
+  };
+
+  const dateIdx = resolveIdx('date', ['date']);
+  const codeIdx = resolveIdx('accountCode', ['code', 'acct']);
+  const nameIdx = resolveIdx('accountName', ['account', 'name', 'desc']);
+  const refIdx = resolveIdx('reference', ['ref', 'num', 'memo']);
+  const debitIdx = resolveIdx('debit', ['debit', 'dr']);
+  const creditIdx = resolveIdx('credit', ['credit', 'cr']);
 
   const missingCols: string[] = [];
   if (dateIdx < 0) missingCols.push('Date');
@@ -406,17 +609,23 @@ function analyzeCsv(csvText: string): CsvAnalysisResult {
   return { rows, totalDebit, totalCredit, difference, isMatched, exceptions };
 }
 
-function validateSourceText(text: string, label: string): SourceFileState {
-  const result = analyzeCsv(text);
+function validateSourceText(
+  text: string,
+  label: string,
+  customMap?: Partial<Record<CanonicalField, string>>
+): SourceFileState {
+  const result = analyzeCsvWithMapping(text, customMap);
   if (result.error) {
     return {
       ...EMPTY_SOURCE_STATE,
       fileName: label,
+      rawText: text,
       error: result.error,
     };
   }
   return {
     fileName: label,
+    rawText: text,
     rows: result.rows,
     totalDebit: result.totalDebit,
     totalCredit: result.totalCredit,
@@ -424,6 +633,22 @@ function validateSourceText(text: string, label: string): SourceFileState {
     isMatched: result.isMatched,
     error: '',
   };
+}
+
+function rowSignature(r: LedgerRow): string {
+  return [
+    normalizeDate(r.date),
+    normalizeText(r.accountCode),
+    normalizeText(r.reference),
+    r.debit.toFixed(2),
+    r.credit.toFixed(2),
+  ].join('|');
+}
+
+function rowRefKey(r: LedgerRow): string {
+  const ref = normalizeText(r.reference);
+  if (ref) return `${ref}|${r.debit > 0 ? 'DR' : 'CR'}`;
+  return `NO_REF|${normalizeDate(r.date)}|${normalizeText(r.accountCode)}|${r.debit.toFixed(2)}|${r.credit.toFixed(2)}`;
 }
 
 function runReconciliationEngine(
@@ -680,6 +905,12 @@ export default function HomePage() {
   const [qbSource, setQbSource] = useState<SourceFileState>(EMPTY_SOURCE_STATE);
   const [xeroTarget, setXeroTarget] = useState<SourceFileState>(EMPTY_SOURCE_STATE);
 
+  // Rule-based Schema Mapper state (local browser only)
+  const [qbSchema, setQbSchema] = useState<SchemaProfile | null>(null);
+  const [xeroSchema, setXeroSchema] = useState<SchemaProfile | null>(null);
+  const [templateName, setTemplateName] = useState<string>('');
+  const [savedTemplates, setSavedTemplates] = useState<SavedMappingTemplate[]>([]);
+
   // Reconciliation engine filters & manual review overrides
   const [reconcileFilter, setReconcileFilter] = useState<ReconcileFilter>('All');
   const [reconcileSearch, setReconcileSearch] = useState<string>('');
@@ -688,6 +919,27 @@ export default function HomePage() {
   // Human-approved correction workflow state (zero mutation of original CSV data)
   const [approvalDecisions, setApprovalDecisions] = useState<Record<string, ApprovalDecision>>({});
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(SCHEMA_TEMPLATE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as SavedMappingTemplate[];
+        if (Array.isArray(parsed)) setSavedTemplates(parsed);
+      }
+    } catch {
+      // Ignore storage read errors in restricted environments
+    }
+  }, []);
+
+  const persistTemplates = (next: SavedMappingTemplate[]) => {
+    setSavedTemplates(next);
+    try {
+      window.localStorage.setItem(SCHEMA_TEMPLATE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage write errors
+    }
+  };
 
   const clearReconciliationState = (nextFileName: string) => {
     setFileName(nextFileName);
@@ -703,7 +955,7 @@ export default function HomePage() {
   };
 
   const loadCsvText = (text: string, label: string) => {
-    const result = analyzeCsv(text);
+    const result = analyzeCsvWithMapping(text);
     if (result.error) {
       clearReconciliationState(label);
       setValidationError(result.error);
@@ -728,6 +980,8 @@ export default function HomePage() {
     setValidationError('');
     setQbSource(EMPTY_SOURCE_STATE);
     setXeroTarget(EMPTY_SOURCE_STATE);
+    setQbSchema(null);
+    setXeroSchema(null);
     setReconcileFilter('All');
     setReconcileSearch('');
     setReviewOverrides({});
@@ -770,27 +1024,117 @@ export default function HomePage() {
 
   const handleDualFile = (target: 'qb' | 'xero', file?: File) => {
     if (!file) return;
-    const setter = target === 'qb' ? setQbSource : setXeroTarget;
     const isCsv =
       file.name.toLowerCase().endsWith('.csv') ||
       file.type === 'text/csv' ||
       file.type === '';
 
     if (!isCsv) {
-      setter({
+      const errState: SourceFileState = {
         ...EMPTY_SOURCE_STATE,
         fileName: file.name,
         error: `Invalid file type for "${file.name}". Please upload a .csv file.`,
-      });
+      };
+      if (target === 'qb') {
+        setQbSource(errState);
+        setQbSchema(null);
+      } else {
+        setXeroTarget(errState);
+        setXeroSchema(null);
+      }
       return;
     }
 
     const reader = new FileReader();
     reader.onload = (e) => {
       const content = String(e.target?.result ?? '');
-      setter(validateSourceText(content, file.name));
+      const profile = buildSchemaProfile(content, undefined, false);
+      if (target === 'qb') {
+        setQbSchema(profile);
+        setQbSource(validateSourceText(content, file.name));
+      } else {
+        setXeroSchema(profile);
+        setXeroTarget(validateSourceText(content, file.name));
+      }
     };
     reader.readAsText(file);
+  };
+
+  const loadBothSamples = () => {
+    setQbSchema(buildSchemaProfile(SAMPLE_QB_CSV, undefined, false));
+    setXeroSchema(buildSchemaProfile(SAMPLE_XERO_CSV, undefined, false));
+    setQbSource(validateSourceText(SAMPLE_QB_CSV, 'sample-qb-source.csv'));
+    setXeroTarget(validateSourceText(SAMPLE_XERO_CSV, 'sample-xero-target.csv'));
+  };
+
+  const updateSchemaField = (
+    target: 'qb' | 'xero',
+    field: CanonicalField,
+    header: string
+  ) => {
+    const current = target === 'qb' ? qbSchema : xeroSchema;
+    const sourceState = target === 'qb' ? qbSource : xeroTarget;
+    if (!current || !sourceState.rawText) return;
+
+    const nextMap: Partial<Record<CanonicalField, string>> = {};
+    for (const meta of CANONICAL_FIELDS) {
+      nextMap[meta.key] =
+        meta.key === field ? header : current.mappings[meta.key]?.selectedHeader ?? '';
+    }
+    const rebuilt = buildSchemaProfile(sourceState.rawText, nextMap, false);
+    if (target === 'qb') setQbSchema(rebuilt);
+    else setXeroSchema(rebuilt);
+  };
+
+  const approveAndApplySchemas = () => {
+    if (qbSchema && qbSource.rawText) {
+      const qbMap = {} as Record<CanonicalField, string>;
+      for (const m of CANONICAL_FIELDS) {
+        qbMap[m.key] = qbSchema.mappings[m.key].selectedHeader;
+      }
+      setQbSchema({ ...qbSchema, approved: true });
+      setQbSource(validateSourceText(qbSource.rawText, qbSource.fileName, qbMap));
+    }
+    if (xeroSchema && xeroTarget.rawText) {
+      const xeroMap = {} as Record<CanonicalField, string>;
+      for (const m of CANONICAL_FIELDS) {
+        xeroMap[m.key] = xeroSchema.mappings[m.key].selectedHeader;
+      }
+      setXeroSchema({ ...xeroSchema, approved: true });
+      setXeroTarget(validateSourceText(xeroTarget.rawText, xeroTarget.fileName, xeroMap));
+    }
+  };
+
+  const saveCurrentMappingTemplate = () => {
+    const trimmed = templateName.trim();
+    if (!trimmed || !qbSchema || !xeroSchema) return;
+    const qbMap = {} as Record<CanonicalField, string>;
+    const xeroMap = {} as Record<CanonicalField, string>;
+    for (const m of CANONICAL_FIELDS) {
+      qbMap[m.key] = qbSchema.mappings[m.key].selectedHeader;
+      xeroMap[m.key] = xeroSchema.mappings[m.key].selectedHeader;
+    }
+    const next: SavedMappingTemplate[] = [
+      { id: `${Date.now()}`, name: trimmed, qbMap, xeroMap },
+      ...savedTemplates.filter((t) => t.name !== trimmed),
+    ];
+    persistTemplates(next);
+    setTemplateName('');
+  };
+
+  const applySavedTemplate = (tpl: SavedMappingTemplate) => {
+    if (qbSource.rawText) {
+      const nextQb = buildSchemaProfile(qbSource.rawText, tpl.qbMap, false);
+      setQbSchema(nextQb);
+    }
+    if (xeroTarget.rawText) {
+      const nextXero = buildSchemaProfile(xeroTarget.rawText, tpl.xeroMap, false);
+      setXeroSchema(nextXero);
+    }
+  };
+
+  const deleteSavedTemplate = (id: string) => {
+    persistTemplates(savedTemplates.filter((t) => t.id !== id));
   };
 
   const toggleStatus = (id: string) => {
@@ -1078,6 +1422,12 @@ export default function HomePage() {
     );
   };
 
+  const confidenceBadgeClass = (c: MappingConfidence) => {
+    if (c === 'High') return 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+    if (c === 'Medium') return 'bg-amber-500/15 text-amber-300 border border-amber-500/30';
+    return 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
+  };
+
   const categoryBadgeClass = (cat: ReconcileCategory) => {
     switch (cat) {
       case 'Exact Match':
@@ -1088,6 +1438,100 @@ export default function HomePage() {
       default:
         return 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
     }
+  };
+
+  const renderSchemaColumn = (
+    label: string,
+    target: 'qb' | 'xero',
+    profile: SchemaProfile | null
+  ) => {
+    if (!profile) {
+      return (
+        <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 text-xs text-slate-500">
+          Load a {label} CSV to detect headers and suggest mappings.
+        </div>
+      );
+    }
+
+    return (
+      <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="text-xs font-semibold text-white">{label} Schema</div>
+          <span
+            className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+              profile.approved
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+            }`}
+          >
+            {profile.approved ? 'Approved' : 'Pending Approval'}
+          </span>
+        </div>
+
+        <div className="space-y-2.5">
+          {CANONICAL_FIELDS.map((meta) => {
+            const sug = profile.mappings[meta.key];
+            return (
+              <div
+                key={`${target}-${meta.key}`}
+                className="rounded-md bg-slate-900/80 border border-slate-800 p-2.5 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-200">
+                    {meta.label}
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${confidenceBadgeClass(
+                      sug.confidence
+                    )}`}
+                  >
+                    {sug.confidence}
+                  </span>
+                </div>
+                <select
+                  value={sug.selectedHeader}
+                  onChange={(e) => updateSchemaField(target, meta.key, e.target.value)}
+                  className="w-full rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+                >
+                  <option value="">-- Unmapped (Missing Required) --</option>
+                  {profile.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+                <div className="text-[11px] text-slate-400">
+                  {sug.reason}
+                  {sug.sampleValues.length > 0 && (
+                    <span className="text-slate-300">
+                      {' '}
+                      Samples: {sug.sampleValues.join(', ')}
+                    </span>
+                  )}
+                </div>
+                {!sug.selectedHeader && meta.required && (
+                  <div className="text-[11px] text-rose-300">
+                    Warning: Required field is unmapped.
+                  </div>
+                )}
+                {sug.typeWarning && (
+                  <div className="text-[11px] text-amber-300">{sug.typeWarning}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="text-[11px] text-slate-400 pt-1 border-t border-slate-800">
+          Unmapped columns preserved (never silently discarded):{' '}
+          <strong className="text-slate-200">
+            {profile.unmappedHeaders.length > 0
+              ? profile.unmappedHeaders.join(', ')
+              : 'None'}
+          </strong>
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -1104,7 +1548,7 @@ export default function HomePage() {
               QuickBooks Desktop to Xero Migration Checker
             </h1>
             <p className="text-sm text-slate-400 mt-1">
-              Validate trial balance CSVs, reconcile Source vs. Target ledgers, review proposed corrections, and export audit summaries.
+              Map CSV schemas locally, validate trial balances, reconcile ledgers, review proposed corrections, and export audit summaries.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -1152,10 +1596,7 @@ export default function HomePage() {
             </div>
             <button
               type="button"
-              onClick={() => {
-                setQbSource(validateSourceText(SAMPLE_QB_CSV, 'sample-qb-source.csv'));
-                setXeroTarget(validateSourceText(SAMPLE_XERO_CSV, 'sample-xero-target.csv'));
-              }}
+              onClick={loadBothSamples}
               className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3.5 py-1.5 text-xs font-medium text-slate-200 cursor-pointer w-fit"
             >
               Load Both Sample Files
@@ -1167,7 +1608,10 @@ export default function HomePage() {
               'Old system trial balance CSV',
               qbSource,
               (f) => handleDualFile('qb', f),
-              () => setQbSource(validateSourceText(SAMPLE_QB_CSV, 'sample-qb-source.csv')),
+              () => {
+                setQbSchema(buildSchemaProfile(SAMPLE_QB_CSV, undefined, false));
+                setQbSource(validateSourceText(SAMPLE_QB_CSV, 'sample-qb-source.csv'));
+              },
               'Load QB Sample'
             )}
             {renderDualSlot(
@@ -1175,8 +1619,94 @@ export default function HomePage() {
               'New system trial balance CSV',
               xeroTarget,
               (f) => handleDualFile('xero', f),
-              () => setXeroTarget(validateSourceText(SAMPLE_XERO_CSV, 'sample-xero-target.csv')),
+              () => {
+                setXeroSchema(buildSchemaProfile(SAMPLE_XERO_CSV, undefined, false));
+                setXeroTarget(validateSourceText(SAMPLE_XERO_CSV, 'sample-xero-target.csv'));
+              },
               'Load Xero Sample'
+            )}
+          </div>
+        </section>
+
+        {/* Rule-Based Schema Mapper (Side-by-Side + Templates + Human Approval) */}
+        <section className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-slate-800 pb-4">
+            <div>
+              <h2 className="text-lg font-semibold text-white">
+                Rule-Based Schema Mapper (Column Detection & Templates)
+              </h2>
+              <p className="text-xs text-slate-400">
+                Heuristic header + sample-value matcher (no external AI model integrated). Review confidence, edit mappings, and approve before applying.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={approveAndApplySchemas}
+                disabled={!qbSchema && !xeroSchema}
+                className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                Approve & Apply Mappings
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {renderSchemaColumn('QuickBooks Desktop', 'qb', qbSchema)}
+            {renderSchemaColumn('Xero', 'xero', xeroSchema)}
+          </div>
+
+          {/* Saved Mapping Templates */}
+          <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-200">
+                Saved Mapping Templates (Browser LocalStorage)
+              </span>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={templateName}
+                  onChange={(e) => setTemplateName(e.target.value)}
+                  placeholder="Template name (e.g. Client A QB-Xero)"
+                  className="rounded bg-slate-900 border border-slate-700 px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
+                />
+                <button
+                  type="button"
+                  onClick={saveCurrentMappingTemplate}
+                  disabled={!qbSchema || !xeroSchema || !templateName.trim()}
+                  className="rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
+                >
+                  Save Template
+                </button>
+              </div>
+            </div>
+            {savedTemplates.length === 0 ? (
+              <p className="text-xs text-slate-500">No saved mapping templates yet.</p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {savedTemplates.map((tpl) => (
+                  <div
+                    key={tpl.id}
+                    className="inline-flex items-center gap-2 rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-xs"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => applySavedTemplate(tpl)}
+                      className="text-indigo-300 hover:text-indigo-200 font-medium cursor-pointer"
+                    >
+                      Apply: {tpl.name}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteSavedTemplate(tpl.id)}
+                      className="text-rose-400 hover:text-rose-300 cursor-pointer"
+                      aria-label={`Delete template ${tpl.name}`}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         </section>
