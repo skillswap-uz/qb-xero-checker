@@ -162,7 +162,7 @@ const CANONICAL_FIELDS: CanonicalFieldMeta[] = [
     key: 'accountName',
     label: 'Account Name',
     required: true,
-    aliases: ['account name', 'account', 'acct name', 'description', 'ledger account', 'name'],
+    aliases: ['account name', 'account', 'acct name', 'description', 'desc', 'ledger account', 'name'],
   },
   {
     key: 'reference',
@@ -174,13 +174,13 @@ const CANONICAL_FIELDS: CanonicalFieldMeta[] = [
     key: 'debit',
     label: 'Debit Amount',
     required: true,
-    aliases: ['debit', 'dr', 'debit amount', 'dr amount', 'debits'],
+    aliases: ['debit', 'dr', 'debit amount', 'dr amount', 'dr amt', 'debits'],
   },
   {
     key: 'credit',
     label: 'Credit Amount',
     required: true,
-    aliases: ['credit', 'cr', 'credit amount', 'cr amount', 'credits'],
+    aliases: ['credit', 'cr', 'credit amount', 'cr amount', 'cr amt', 'credits'],
   },
 ];
 
@@ -1257,19 +1257,27 @@ export default function HomePage() {
       (e) => e.status === 'Reviewed'
     ).length;
 
+    const hasDualSession = Boolean(reconciliation);
+    const sessionScopeLabel = hasLoadedData
+      ? 'Current Single-File Session'
+      : hasDualSession
+      ? 'Dual-File Session (Single-File Checker Empty)'
+      : 'No Active Session File (Historical/Recorded Log Only)';
+
     const today = new Date().toISOString().slice(0, 10);
     const header = [
       'Section',
-      'Row #',
-      'Issue Type',
+      'Timestamp / Row #',
+      'Category / Issue Type',
       'Account / Reference',
-      'Status',
+      'Decision / Status',
       'Details / Reason',
     ]
       .map(escapeCsvCell)
       .join(',');
 
     const summaryEntries: Array<[string, string]> = [
+      ['Session Scope', sessionScopeLabel],
       ['Source File', fileName],
       ['Total Records', String(rows.length)],
       ['Total Debit', totalDebit.toFixed(2)],
@@ -1282,18 +1290,20 @@ export default function HomePage() {
       ['Total Issues Found', String(exceptions.length)],
       ['Needs Correction', String(currentNeedsCorrection)],
       ['Reviewed', String(currentReviewed)],
-      ['Correction Proposals Approved', String(approvalCounts.approved)],
-      ['Correction Proposals Rejected', String(approvalCounts.rejected)],
+      ['Proposals Approved (Session)', String(approvalCounts.approved)],
+      ['Proposals Rejected (Session)', String(approvalCounts.rejected)],
     ];
 
     const summaryLines = summaryEntries.map(([metric, val]) =>
-      ['Summary', '', 'Metric', metric, '', val].map(escapeCsvCell).join(',')
+      ['Session Summary', '', 'Metric', metric, hasLoadedData ? 'Active' : 'Empty', val]
+        .map(escapeCsvCell)
+        .join(',')
     );
 
     const exceptionLines = exceptions.map((ex) =>
       [
-        'Exception',
-        ex.rowNumber,
+        'Session Exception',
+        `Row ${ex.rowNumber}`,
         ex.issueType,
         ex.accountOrRef,
         ex.status,
@@ -1305,12 +1315,12 @@ export default function HomePage() {
 
     const auditLines = auditLog.map((entry) =>
       [
-        'Audit Log',
+        'Recorded Audit Log',
         entry.timestamp,
         entry.category,
         entry.matchKey,
         entry.decision,
-        `${entry.beforeSummary} -> ${entry.afterSummary}`,
+        `[${hasLoadedData || hasDualSession ? 'Current Session' : 'Historical/Unloaded File'}] ${entry.beforeSummary} -> ${entry.afterSummary}`,
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -1541,8 +1551,8 @@ export default function HomePage() {
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-b border-slate-800 pb-5">
           <div>
             <div className="inline-flex items-center gap-2 rounded-full bg-emerald-500/10 border border-emerald-500/30 px-3 py-1 text-xs font-medium text-emerald-300 mb-2">
-              <span>Zero-Knowledge Local Processing</span>
-              <span>• 100% In-Browser CSV</span>
+              <span>Local Browser Processing</span>
+              <span>• Client-Side CSV & LocalStorage</span>
             </div>
             <h1 className="text-2xl md:text-3xl font-bold tracking-tight text-white">
               QuickBooks Desktop to Xero Migration Checker
@@ -1628,7 +1638,7 @@ export default function HomePage() {
           </div>
         </section>
 
-        {/* Rule-Based Schema Mapper (Side-by-Side + Templates + Human Approval) */}
+        {/* Rule-Based Schema Mapper */}
         <section className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-slate-800 pb-4">
             <div>
@@ -1656,7 +1666,6 @@ export default function HomePage() {
             {renderSchemaColumn('Xero', 'xero', xeroSchema)}
           </div>
 
-          {/* Saved Mapping Templates */}
           <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <span className="text-xs font-semibold text-slate-200">
@@ -2050,7 +2059,6 @@ export default function HomePage() {
             </span>
           </div>
 
-          {/* Required CSV Columns Guide */}
           <div className="mt-4 pt-4 border-t border-slate-800/80 text-left max-w-4xl mx-auto">
             <p className="text-xs font-semibold text-slate-300">
               Required CSV columns:{' '}
