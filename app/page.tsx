@@ -146,6 +146,30 @@ interface AuditLogEntry {
   afterSummary: string;
 }
 
+type MigrationRunStatus = 'Completed' | 'Issues Found' | 'In Review';
+
+interface MigrationRunRecord {
+  runId: string;
+  savedAt: string;
+  qbFileName: string;
+  xeroFileName: string;
+  singleFileName: string;
+  totalQbRecords: number;
+  totalXeroRecords: number;
+  matchedRecords: number;
+  unmatchedRecords: number;
+  duplicateRecords: number;
+  ambiguousRecords: number;
+  debitDiff: number;
+  creditDiff: number;
+  approvedProposals: number;
+  rejectedProposals: number;
+  pendingProposals: number;
+  auditEventCount: number;
+  status: MigrationRunStatus;
+  auditSnapshot: AuditLogEntry[];
+}
+
 const CANONICAL_FIELDS: CanonicalFieldMeta[] = [
   {
     key: 'date',
@@ -186,6 +210,7 @@ const CANONICAL_FIELDS: CanonicalFieldMeta[] = [
 ];
 
 const SCHEMA_TEMPLATE_STORAGE_KEY = 'ledgerly_schema_templates_v1';
+const MIGRATION_HISTORY_STORAGE_KEY = 'ledgerly_migration_runs_v1';
 
 const TEMPLATE_CSV = `Date,Account Code,Account Name,Reference,Debit,Credit
 2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00`;
@@ -309,7 +334,7 @@ function looksLikeDate(value: string): boolean {
   const v = (value || '').trim();
   return (
     /^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(v) ||
-    /^\d{1,2}[-/]\d{1,2}[-/]\d{4}$/.test(v)
+    /^\d{1,2}[-/]\d{1,2}[-/](\d{4})$/.test(v)
   );
 }
 
@@ -888,6 +913,17 @@ function runReconciliationEngine(
   };
 }
 
+function triggerCsvDownload(filename: string, lines: string[]) {
+  const csvContent = lines.join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 export default function HomePage() {
   const [fileName, setFileName] = useState<string>('No file loaded');
   const [rows, setRows] = useState<LedgerRow[]>([]);
@@ -917,12 +953,24 @@ export default function HomePage() {
   const [approvalDecisions, setApprovalDecisions] = useState<Record<string, ApprovalDecision>>({});
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
 
+  // Browser-local Migration History & Run Management (metadata + summary only; no raw CSV persisted)
+  const [migrationRuns, setMigrationRuns] = useState<MigrationRunRecord[]>([]);
+  const [historySearch, setHistorySearch] = useState<string>('');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<'All' | MigrationRunStatus>('All');
+  const [selectedRun, setSelectedRun] = useState<MigrationRunRecord | null>(null);
+  const [historyNotice, setHistoryNotice] = useState<string>('');
+
   useEffect(() => {
     try {
-      const raw = window.localStorage.getItem(SCHEMA_TEMPLATE_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as SavedMappingTemplate[];
+      const rawTemplates = window.localStorage.getItem(SCHEMA_TEMPLATE_STORAGE_KEY);
+      if (rawTemplates) {
+        const parsed = JSON.parse(rawTemplates) as SavedMappingTemplate[];
         if (Array.isArray(parsed)) setSavedTemplates(parsed);
+      }
+      const rawRuns = window.localStorage.getItem(MIGRATION_HISTORY_STORAGE_KEY);
+      if (rawRuns) {
+        const parsedRuns = JSON.parse(rawRuns) as MigrationRunRecord[];
+        if (Array.isArray(parsedRuns)) setMigrationRuns(parsedRuns);
       }
     } catch {
       // Ignore storage read errors in restricted environments
@@ -933,6 +981,15 @@ export default function HomePage() {
     setSavedTemplates(next);
     try {
       window.localStorage.setItem(SCHEMA_TEMPLATE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage write errors
+    }
+  };
+
+  const persistRuns = (next: MigrationRunRecord[]) => {
+    setMigrationRuns(next);
+    try {
+      window.localStorage.setItem(MIGRATION_HISTORY_STORAGE_KEY, JSON.stringify(next));
     } catch {
       // Ignore storage write errors
     }
@@ -984,16 +1041,12 @@ export default function HomePage() {
     setReviewOverrides({});
     setApprovalDecisions({});
     setAuditLog([]);
+    setSelectedRun(null);
+    setHistoryNotice('');
   };
 
   const downloadTemplateCsv = () => {
-    const blob = new Blob([TEMPLATE_CSV], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'qb-to-xero-trial-balance-template.csv';
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerCsvDownload('qb-to-xero-trial-balance-template.csv', [TEMPLATE_CSV]);
   };
 
   const handleFile = (file?: File) => {
@@ -1258,6 +1311,145 @@ export default function HomePage() {
     setReviewOverrides((prev) => ({ ...prev, [id]: next }));
   };
 
+  const saveCurrentMigrationRun = () => {
+    if (!reconciliation && !hasLoadedData) {
+      setHistoryNotice('Load a reconciliation comparison or trial balance CSV before saving a run.');
+      return;
+    }
+
+    const now = new Date();
+    const runId = `RUN-${now.toISOString().replace(/[-:T.Z]/g, '').slice(0, 14)}-${Math.random()
+      .toString(36)
+      .slice(2, 5)
+      .toUpperCase()}`;
+
+    const hasExceptions = reconciliation
+      ? reconciliation.unmatchedRecords +
+          reconciliation.duplicateRecords +
+          reconciliation.ambiguousRecords >
+        0
+      : exceptions.length > 0;
+
+    let status: MigrationRunStatus = 'Completed';
+    if (approvalCounts.pending > 0 || needsCorrectionCount > 0) {
+      status = 'In Review';
+    } else if (hasExceptions) {
+      status = 'Issues Found';
+    }
+
+    const record: MigrationRunRecord = {
+      runId,
+      savedAt: now.toISOString().replace('T', ' ').slice(0, 19),
+      qbFileName: qbSource.fileName,
+      xeroFileName: xeroTarget.fileName,
+      singleFileName: fileName,
+      totalQbRecords: reconciliation ? reconciliation.totalSourceRecords : rows.length,
+      totalXeroRecords: reconciliation ? reconciliation.totalTargetRecords : 0,
+      matchedRecords: reconciliation ? reconciliation.matchedRecords : 0,
+      unmatchedRecords: reconciliation ? reconciliation.unmatchedRecords : exceptions.length,
+      duplicateRecords: reconciliation ? reconciliation.duplicateRecords : 0,
+      ambiguousRecords: reconciliation ? reconciliation.ambiguousRecords : 0,
+      debitDiff: reconciliation ? reconciliation.debitDiff : difference,
+      creditDiff: reconciliation ? reconciliation.creditDiff : 0,
+      approvedProposals: approvalCounts.approved,
+      rejectedProposals: approvalCounts.rejected,
+      pendingProposals: approvalCounts.pending,
+      auditEventCount: auditLog.length,
+      status,
+      auditSnapshot: auditLog.slice(0, 50),
+    };
+
+    const next = [record, ...migrationRuns];
+    persistRuns(next);
+    setSelectedRun(record);
+    setHistoryNotice(`Saved ${runId} locally in this browser.`);
+  };
+
+  const downloadRunReport = (run: MigrationRunRecord) => {
+    const header = [
+      'Section',
+      'Timestamp / Row #',
+      'Category / Issue Type',
+      'Account / Reference',
+      'Decision / Status',
+      'Details / Reason',
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+
+    const summaryEntries: Array<[string, string]> = [
+      ['Run ID', run.runId],
+      ['Saved At (UTC)', run.savedAt],
+      ['Run Status', run.status],
+      ['QB Source File', run.qbFileName],
+      ['Xero Target File', run.xeroFileName],
+      ['Single-File Checker', run.singleFileName],
+      ['QB Records', String(run.totalQbRecords)],
+      ['Xero Records', String(run.totalXeroRecords)],
+      ['Exact Matches', String(run.matchedRecords)],
+      ['Unmatched Records', String(run.unmatchedRecords)],
+      ['Duplicates', String(run.duplicateRecords)],
+      ['Ambiguous', String(run.ambiguousRecords)],
+      ['Debit Diff', run.debitDiff.toFixed(2)],
+      ['Credit Diff', run.creditDiff.toFixed(2)],
+      ['Approved Proposals', String(run.approvedProposals)],
+      ['Rejected Proposals', String(run.rejectedProposals)],
+      ['Pending Proposals', String(run.pendingProposals)],
+      ['Audit Log Events', String(run.auditEventCount)],
+    ];
+
+    const summaryLines = summaryEntries.map(([metric, val]) =>
+      ['Historical Run Summary', run.savedAt, 'Metric', metric, run.status, val]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+
+    const auditLines = (run.auditSnapshot || []).map((entry) =>
+      [
+        'Historical Audit Snapshot',
+        entry.timestamp,
+        entry.category,
+        entry.matchKey,
+        entry.decision,
+        `[${entry.id} | ${run.runId}] ${entry.beforeSummary} -> ${entry.afterSummary}`,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+
+    triggerCsvDownload(`ledgerly-${run.runId.toLowerCase()}-report.csv`, [
+      header,
+      ...summaryLines,
+      ...auditLines,
+    ]);
+  };
+
+  const deleteRunWithConfirmation = (runId: string) => {
+    const ok = window.confirm(
+      `Delete migration history record ${runId} from this browser? This cannot be undone.`
+    );
+    if (!ok) return;
+    const next = migrationRuns.filter((r) => r.runId !== runId);
+    persistRuns(next);
+    if (selectedRun?.runId === runId) setSelectedRun(null);
+    setHistoryNotice(`Deleted ${runId} from local history.`);
+  };
+
+  const filteredRuns = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return migrationRuns.filter((run) => {
+      const matchesStatus =
+        historyStatusFilter === 'All' || run.status === historyStatusFilter;
+      const matchesQuery =
+        !q ||
+        run.runId.toLowerCase().includes(q) ||
+        run.qbFileName.toLowerCase().includes(q) ||
+        run.xeroFileName.toLowerCase().includes(q) ||
+        run.singleFileName.toLowerCase().includes(q);
+      return matchesStatus && matchesQuery;
+    });
+  }, [migrationRuns, historySearch, historyStatusFilter]);
+
   const downloadReport = () => {
     const currentNeedsCorrection = exceptions.filter(
       (e) => e.status === 'Needs Correction'
@@ -1340,16 +1532,12 @@ export default function HomePage() {
         .join(',')
     );
 
-    const csvContent = [header, ...summaryLines, ...exceptionLines, ...auditLines].join(
-      '\n'
-    );
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `qb-to-xero-summary-report-${today}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerCsvDownload(`qb-to-xero-summary-report-${today}.csv`, [
+      header,
+      ...summaryLines,
+      ...exceptionLines,
+      ...auditLines,
+    ]);
   };
 
   const renderDualSlot = (
@@ -1458,6 +1646,17 @@ export default function HomePage() {
         return 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
       case 'Duplicate Record':
       case 'Ambiguous Match':
+        return 'bg-amber-500/15 text-amber-300 border border-amber-500/30';
+      default:
+        return 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
+    }
+  };
+
+  const runStatusBadgeClass = (status: MigrationRunStatus) => {
+    switch (status) {
+      case 'Completed':
+        return 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+      case 'In Review':
         return 'bg-amber-500/15 text-amber-300 border border-amber-500/30';
       default:
         return 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
@@ -1741,9 +1940,18 @@ export default function HomePage() {
                 Advisory comparison only — does not guarantee accounting accuracy or auto-modify records. Human review required for exceptions.
               </p>
             </div>
-            <span className="rounded-full bg-slate-800 border border-slate-700 px-3 py-1 text-xs font-medium text-slate-300 w-fit">
-              {reconciliation ? 'Comparison Ready' : 'Awaiting Both Valid Files'}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={saveCurrentMigrationRun}
+                className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+              >
+                Save Run to Local History
+              </button>
+              <span className="rounded-full bg-slate-800 border border-slate-700 px-3 py-1 text-xs font-medium text-slate-300 w-fit">
+                {reconciliation ? 'Comparison Ready' : 'Awaiting Both Valid Files'}
+              </span>
+            </div>
           </div>
 
           {!reconciliation ? (
@@ -2028,6 +2236,174 @@ export default function HomePage() {
                 </div>
               </div>
             </>
+          )}
+        </section>
+
+        {/* Browser-Local Migration History & Run Management */}
+        <section className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-slate-800 pb-4">
+            <div>
+              <h2 className="text-lg font-semibold text-white">
+                Migration History & Run Management ({migrationRuns.length})
+              </h2>
+              <p className="text-xs text-slate-400">
+                Saved locally in this browser only (no cloud sync; raw CSV contents are not persisted).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {(['All', 'Completed', 'Issues Found', 'In Review'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setHistoryStatusFilter(st)}
+                  className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                    historyStatusFilter === st
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+              <input
+                type="text"
+                value={historySearch}
+                onChange={(e) => setHistorySearch(e.target.value)}
+                placeholder="Search run ID or file..."
+                className="rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+              />
+              <button
+                type="button"
+                onClick={saveCurrentMigrationRun}
+                className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+              >
+                Save Current Run
+              </button>
+            </div>
+          </div>
+
+          {historyNotice && (
+            <div className="rounded-lg bg-indigo-500/10 border border-indigo-500/30 px-3.5 py-2 text-xs text-indigo-200">
+              {historyNotice}
+            </div>
+          )}
+
+          <div className="overflow-x-auto border border-slate-800 rounded-lg">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950 text-slate-400 uppercase">
+                <tr>
+                  <th className="py-3 px-3">Run ID & Time</th>
+                  <th className="py-3 px-3">Files (QB / Xero)</th>
+                  <th className="py-3 px-3">Records & Matches</th>
+                  <th className="py-3 px-3">Approvals / Audit</th>
+                  <th className="py-3 px-3">Status</th>
+                  <th className="py-3 px-3">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800">
+                {filteredRuns.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-6 px-4 text-center text-slate-400">
+                      No saved migration runs in this browser yet. Click &ldquo;Save Current Run&rdquo; after reconciling.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredRuns.map((run) => (
+                    <tr key={run.runId} className="hover:bg-slate-800/40 align-top">
+                      <td className="py-3 px-3 font-mono">
+                        <div className="text-white font-semibold">{run.runId}</div>
+                        <div className="text-slate-400">{run.savedAt}</div>
+                      </td>
+                      <td className="py-3 px-3 text-slate-300">
+                        <div>QB: {run.qbFileName}</div>
+                        <div>Xero: {run.xeroFileName}</div>
+                      </td>
+                      <td className="py-3 px-3 font-mono text-slate-300">
+                        <div>
+                          QB {run.totalQbRecords} / Xero {run.totalXeroRecords}
+                        </div>
+                        <div>
+                          Match: {run.matchedRecords} • Diffs: {run.unmatchedRecords}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 font-mono text-slate-300">
+                        <div>
+                          A: {run.approvedProposals} / R: {run.rejectedProposals} / P: {run.pendingProposals}
+                        </div>
+                        <div>Audit Events: {run.auditEventCount}</div>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span
+                          className={`inline-block rounded-full px-2.5 py-1 text-[11px] font-semibold ${runStatusBadgeClass(
+                            run.status
+                          )}`}
+                        >
+                          {run.status}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap space-x-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedRun(run)}
+                          className="rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] text-white cursor-pointer"
+                        >
+                          View
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => downloadRunReport(run)}
+                          className="rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 px-2.5 py-1 text-[11px] text-indigo-200 cursor-pointer"
+                        >
+                          CSV
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteRunWithConfirmation(run.runId)}
+                          className="rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 px-2.5 py-1 text-[11px] text-rose-200 cursor-pointer"
+                        >
+                          Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {selectedRun && (
+            <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-sm font-semibold text-white">
+                  Run Snapshot: {selectedRun.runId}{' '}
+                  <span className="text-xs font-normal text-slate-400">
+                    ({selectedRun.savedAt})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedRun(null)}
+                  className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono text-slate-300">
+                <div>Debit Diff: ${selectedRun.debitDiff.toFixed(2)}</div>
+                <div>Credit Diff: ${selectedRun.creditDiff.toFixed(2)}</div>
+                <div>Duplicates: {selectedRun.duplicateRecords}</div>
+                <div>Ambiguous: {selectedRun.ambiguousRecords}</div>
+              </div>
+              {selectedRun.auditSnapshot.length > 0 && (
+                <ul className="divide-y divide-slate-800/70 text-xs font-mono text-slate-300 pt-2 border-t border-slate-800">
+                  {selectedRun.auditSnapshot.map((entry) => (
+                    <li key={entry.id} className="py-1.5">
+                      [{entry.timestamp}] <strong>{entry.decision}</strong> — {entry.category} ({entry.matchKey}): {entry.beforeSummary} → {entry.afterSummary}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
         </section>
 
