@@ -136,6 +136,7 @@ interface ReconciliationSummary {
 
 interface AuditLogEntry {
   id: string;
+  createdAtMs: number;
   timestamp: string;
   proposalId: string;
   category: ReconcileCategory;
@@ -901,22 +902,18 @@ export default function HomePage() {
   const [issueFilter, setIssueFilter] = useState<IssueFilter>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
-  // Dual-file import module state (Source: QuickBooks Desktop, Target: Xero)
   const [qbSource, setQbSource] = useState<SourceFileState>(EMPTY_SOURCE_STATE);
   const [xeroTarget, setXeroTarget] = useState<SourceFileState>(EMPTY_SOURCE_STATE);
 
-  // Rule-based Schema Mapper state (local browser only)
   const [qbSchema, setQbSchema] = useState<SchemaProfile | null>(null);
   const [xeroSchema, setXeroSchema] = useState<SchemaProfile | null>(null);
   const [templateName, setTemplateName] = useState<string>('');
   const [savedTemplates, setSavedTemplates] = useState<SavedMappingTemplate[]>([]);
 
-  // Reconciliation engine filters & manual review overrides
   const [reconcileFilter, setReconcileFilter] = useState<ReconcileFilter>('All');
   const [reconcileSearch, setReconcileSearch] = useState<string>('');
   const [reviewOverrides, setReviewOverrides] = useState<Record<string, ReviewStatus>>({});
 
-  // Human-approved correction workflow state (zero mutation of original CSV data)
   const [approvalDecisions, setApprovalDecisions] = useState<Record<string, ApprovalDecision>>({});
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
 
@@ -1206,11 +1203,23 @@ export default function HomePage() {
   }, [proposalItems, approvalDecisions]);
 
   const recordDecision = (item: ReconcileItem, decision: 'Approved' | 'Rejected') => {
+    const nowMs = Date.now();
+    const latest = auditLog[0];
+    if (
+      latest &&
+      latest.proposalId === item.id &&
+      latest.decision === decision &&
+      nowMs - latest.createdAtMs < 2000
+    ) {
+      return;
+    }
+
     setApprovalDecisions((prev) => ({ ...prev, [item.id]: decision }));
     setReviewOverrides((prev) => ({ ...prev, [item.id]: 'Reviewed' }));
     const entry: AuditLogEntry = {
-      id: `${item.id}-${Date.now()}`,
-      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      id: `evt-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAtMs: nowMs,
+      timestamp: new Date(nowMs).toISOString().replace('T', ' ').slice(0, 19),
       proposalId: item.id,
       category: item.category,
       matchKey: item.matchKey,
@@ -1292,6 +1301,11 @@ export default function HomePage() {
       ['Reviewed', String(currentReviewed)],
       ['Proposals Approved (Session)', String(approvalCounts.approved)],
       ['Proposals Rejected (Session)', String(approvalCounts.rejected)],
+      ['Audit Log Events (Total)', String(auditLog.length)],
+      [
+        'Audit Log Rejected Events',
+        String(auditLog.filter((e) => e.decision === 'Rejected').length),
+      ],
     ];
 
     const summaryLines = summaryEntries.map(([metric, val]) =>
@@ -1320,7 +1334,7 @@ export default function HomePage() {
         entry.category,
         entry.matchKey,
         entry.decision,
-        `[${hasLoadedData || hasDualSession ? 'Current Session' : 'Historical/Unloaded File'}] ${entry.beforeSummary} -> ${entry.afterSummary}`,
+        `[${entry.id} | ${hasLoadedData || hasDualSession ? 'Current Session' : 'Historical/Unloaded File'}] ${entry.beforeSummary} -> ${entry.afterSummary}`,
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -1547,7 +1561,6 @@ export default function HomePage() {
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100 p-6 md:p-10">
       <div className="max-w-6xl mx-auto space-y-6">
-        {/* Header */}
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-b border-slate-800 pb-5">
           <div>
             <div className="inline-flex items-center gap-2 rounded-full bg-emerald-500/10 border border-emerald-500/30 px-3 py-1 text-xs font-medium text-emerald-300 mb-2">
@@ -1593,7 +1606,6 @@ export default function HomePage() {
           </div>
         </div>
 
-        {/* Dual-File Import Module */}
         <section className="space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
@@ -1638,7 +1650,6 @@ export default function HomePage() {
           </div>
         </section>
 
-        {/* Rule-Based Schema Mapper */}
         <section className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-slate-800 pb-4">
             <div>
@@ -1720,7 +1731,6 @@ export default function HomePage() {
           </div>
         </section>
 
-        {/* Core Reconciliation Engine Dashboard & Side-by-Side Comparison */}
         <section className="rounded-xl bg-slate-900 border border-slate-800 overflow-hidden space-y-5 p-5">
           <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 border-b border-slate-800 pb-4">
             <div>
@@ -1914,7 +1924,6 @@ export default function HomePage() {
                 </table>
               </div>
 
-              {/* Human-Approved Correction Workflow */}
               <div className="pt-4 border-t border-slate-800 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                   <div>
@@ -1997,7 +2006,6 @@ export default function HomePage() {
                   })}
                 </div>
 
-                {/* Audit Log */}
                 <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-2">
                   <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                     Correction Audit Log ({auditLog.length} actions)
@@ -2023,7 +2031,6 @@ export default function HomePage() {
           )}
         </section>
 
-        {/* Single-File Upload Zone */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -2055,201 +2062,4 @@ export default function HomePage() {
               />
             </label>
             <span className="text-xs text-slate-400">
-              Active File: <strong className="text-slate-200">{fileName}</strong> ({rows.length} rows)
-            </span>
-          </div>
-
-          <div className="mt-4 pt-4 border-t border-slate-800/80 text-left max-w-4xl mx-auto">
-            <p className="text-xs font-semibold text-slate-300">
-              Required CSV columns:{' '}
-              <span className="font-mono text-indigo-300">
-                Date, Account Code, Account Name, Reference, Debit, Credit
-              </span>
-            </p>
-            <p className="text-xs text-slate-400 mt-1 font-mono break-all">
-              Example row: 2026-01-05,1000,Business Checking,DEP-101,15000.00,0.00
-            </p>
-          </div>
-
-          {validationError && (
-            <div
-              role="alert"
-              className="mt-4 rounded-lg bg-rose-500/15 border border-rose-500/40 px-4 py-3 text-xs font-medium text-rose-200 text-left max-w-4xl mx-auto"
-            >
-              {validationError}
-            </div>
-          )}
-        </div>
-
-        {/* Summary Cards */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
-                Trial Balance Summary
-              </h2>
-              {hasLoadedData ? (
-                <span
-                  className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                    isMatched
-                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                      : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                  }`}
-                >
-                  {isMatched ? 'Matched' : 'Unmatched'}
-                </span>
-              ) : (
-                <span className="rounded-full px-3 py-1 text-xs font-semibold bg-slate-800 text-slate-400 border border-slate-700">
-                  {validationError ? 'Invalid File' : 'No file loaded'}
-                </span>
-              )}
-            </div>
-            <div className="grid grid-cols-3 gap-3 pt-1">
-              <div>
-                <div className="text-xs text-slate-400">Total Debit</div>
-                <div className="text-lg font-bold text-white">
-                  {hasLoadedData ? `$${totalDebit.toFixed(2)}` : '—'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs text-slate-400">Total Credit</div>
-                <div className="text-lg font-bold text-white">
-                  {hasLoadedData ? `$${totalCredit.toFixed(2)}` : '—'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs text-slate-400">Difference</div>
-                <div className="text-lg font-bold text-amber-300">
-                  {hasLoadedData ? `$${difference.toFixed(2)}` : '—'}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-3">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
-              Review Progress Counter
-            </h2>
-            <div className="grid grid-cols-3 gap-3 pt-1">
-              <div>
-                <div className="text-xs text-slate-400">Issues Found</div>
-                <div className="text-lg font-bold text-white">
-                  {hasLoadedData ? exceptions.length : '—'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs text-slate-400">Needs Correction</div>
-                <div className="text-lg font-bold text-amber-300">
-                  {hasLoadedData ? needsCorrectionCount : '—'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs text-slate-400">Reviewed</div>
-                <div className="text-lg font-bold text-emerald-300">
-                  {hasLoadedData ? reviewedCount : '—'}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Exceptions Table */}
-        <div className="rounded-xl bg-slate-900 border border-slate-800 overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-800 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-white">
-                Exception List ({filteredExceptions.length} of {exceptions.length})
-              </h2>
-              <p className="text-xs text-slate-400">
-                Click status pill to toggle review state • Filter by status, issue type, or reference
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {(['All', 'Needs Correction', 'Reviewed'] as StatusFilter[]).map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setStatusFilter(st)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
-                    statusFilter === st
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  {st}
-                </button>
-              ))}
-              <select
-                value={issueFilter}
-                onChange={(e) => setIssueFilter(e.target.value as IssueFilter)}
-                aria-label="Filter by issue type"
-                className="rounded-lg bg-slate-800 border border-slate-700 px-3 py-1.5 text-xs text-slate-200"
-              >
-                <option value="All">All Issues</option>
-                <option value="Duplicate">Duplicate</option>
-                <option value="Balance Mismatch">Balance Mismatch</option>
-                <option value="Trial Balance Imbalance">Trial Balance Imbalance</option>
-                <option value="Missing Field">Missing Field</option>
-              </select>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search ref, account, row..."
-                className="rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
-              />
-            </div>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-slate-950/70 text-slate-400 text-xs uppercase">
-                <tr>
-                  <th className="py-3 px-4">Row #</th>
-                  <th className="py-3 px-4">Issue Type</th>
-                  <th className="py-3 px-4">Account / Reference</th>
-                  <th className="py-3 px-4">Reason</th>
-                  <th className="py-3 px-4">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800">
-                {filteredExceptions.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="py-8 px-4 text-center text-slate-400">
-                      {validationError
-                        ? 'Fix the CSV validation error above and upload a valid file.'
-                        : exceptions.length === 0
-                        ? 'No exceptions detected yet. Click “Load Sample QB-to-Xero CSV” or upload a CSV file.'
-                        : 'No matching exceptions for the current filter/search.'}
-                    </td>
-                  </tr>
-                ) : (
-                  filteredExceptions.map((item) => (
-                    <tr key={item.id} className="hover:bg-slate-800/40">
-                      <td className="py-3 px-4 font-mono text-slate-300">{item.rowNumber}</td>
-                      <td className="py-3 px-4 font-medium text-white">{item.issueType}</td>
-                      <td className="py-3 px-4 text-slate-300">{item.accountOrRef}</td>
-                      <td className="py-3 px-4 text-slate-300">{item.reason}</td>
-                      <td className="py-3 px-4">
-                        <button
-                          type="button"
-                          onClick={() => toggleStatus(item.id)}
-                          className={`rounded-full px-3 py-1 text-xs font-semibold transition cursor-pointer ${
-                            item.status === 'Reviewed'
-                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                              : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                          }`}
-                        >
-                          {item.status}
-                        </button>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </main>
-  );
-}
+              Active File: <strong className="text-slate-200">{fileName}</strong> ({rows.length
