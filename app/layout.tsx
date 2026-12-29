@@ -13,12 +13,16 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Ledgerly | Migration & Reconciliation",
+  title: "REKLYRA | Financial Data. Reconciled with Confidence.",
   description:
-    "Validate trial balance CSVs, catch migration exceptions, and export audit summaries for QuickBooks Desktop to Xero migrations.",
+    "Financial Data. Reconciled with Confidence. Validate trial balance CSVs, catch migration exceptions, and export audit summaries for QuickBooks Desktop to Xero migrations.",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
   return (
     <html
       lang="en"
